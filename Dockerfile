@@ -76,9 +76,14 @@ FROM chef AS cacher
 COPY --from=planner /app/recipe.json /app/recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release --recipe-path recipe.json \
+    --mount=type=secret,id=github_token \
+    if [ -f /run/secrets/github_token ]; then \
+      git config --global url."https://$(cat /run/secrets/github_token)@github.com/".insteadOf "https://github.com/"; \
+    fi \
+    && cargo chef cook --release --recipe-path recipe.json \
     -p wattetheria-kernel \
-    -p wattetheria-client-cli
+    -p wattetheria-client-cli \
+    && rm -f /root/.gitconfig
 
 FROM chef AS builder
 
@@ -119,7 +124,12 @@ RUN curl -fsSL \
 ENV WATTSWARM_SYNC_PROTO=/tmp/wattetheria_sync.proto
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release -p wattetheria-kernel -p wattetheria-client-cli
+    --mount=type=secret,id=github_token \
+    if [ -f /run/secrets/github_token ]; then \
+      git config --global url."https://$(cat /run/secrets/github_token)@github.com/".insteadOf "https://github.com/"; \
+    fi \
+    && cargo build --release -p wattetheria-kernel -p wattetheria-client-cli \
+    && rm -f /root/.gitconfig
 
 FROM debian:bookworm-slim
 
