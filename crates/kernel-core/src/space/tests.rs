@@ -145,7 +145,7 @@ fn generated_package_loads_with_original_tiles_and_version() {
     assert_eq!(package.movement_search_radius, Some(2));
     assert_eq!(
         package.space_version,
-        "sha256:f86873ea360b8259953ee62191cb6188e8a3cc201a42c111952a6b7a8119cb26"
+        "sha256:4290651262830405afe1ba066159b1523c214222e711bbd4a83600bf4dbad05b"
     );
     assert_eq!(
         package
