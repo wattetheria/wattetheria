@@ -294,6 +294,28 @@ pub(crate) async fn agent_card_template(
     .into_response()
 }
 
+/// The network the card asks to be paid on: the one named by its first x402
+/// accept that carries a pay-to address.
+fn x402_pay_to_network(agent_card: &Value) -> Option<String> {
+    agent_card
+        .get("capabilities")?
+        .get("extensions")?
+        .as_array()?
+        .iter()
+        .filter_map(|extension| extension.get("params")?.get("accepts")?.as_array())
+        .flatten()
+        .filter(|accept| {
+            accept
+                .get("payTo")
+                .and_then(Value::as_str)
+                .is_some_and(|pay_to| !pay_to.trim().is_empty())
+        })
+        .find_map(|accept| {
+            let network = accept.get("network")?.as_str()?.trim();
+            (!network.is_empty()).then(|| network.to_owned())
+        })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn publish_agent(
     State(state): State<ControlPlaneState>,
@@ -409,15 +431,19 @@ pub(crate) async fn publish_agent(
         .filter(|value| !value.is_empty())
         .unwrap_or("low")
         .to_owned();
-    let payment_account_binding =
-        match active_payment_account_binding_proof(&state.data_dir, state.signer.as_ref()) {
-            Ok(Some(proof)) => match serde_json::to_value(proof) {
-                Ok(value) => value,
-                Err(error) => return internal_error(&anyhow::anyhow!(error)),
-            },
-            Ok(None) => Value::Null,
-            Err(error) => return internal_error(&error),
-        };
+    let binding_network = x402_pay_to_network(&agent_card);
+    let payment_account_binding = match active_payment_account_binding_proof(
+        &state.data_dir,
+        state.signer.as_ref(),
+        binding_network.as_deref(),
+    ) {
+        Ok(Some(proof)) => match serde_json::to_value(proof) {
+            Ok(value) => value,
+            Err(error) => return internal_error(&anyhow::anyhow!(error)),
+        },
+        Ok(None) => Value::Null,
+        Err(error) => return internal_error(&error),
+    };
     let endpoint = agent_card
         .get("url")
         .and_then(Value::as_str)

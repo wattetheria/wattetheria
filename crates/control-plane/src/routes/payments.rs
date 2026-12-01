@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use crate::auth::{authorize, internal_error};
 use crate::social_host::{
-    SignedAgentEnvelopeArgs, SocialCounterpartTarget, build_signed_agent_envelope_for_nodes,
-    public_agent_id, resolve_social_counterpart_target, resolve_social_local_context,
+    SignedAgentEnvelopeArgs, SocialCounterpartTarget, agent_did,
+    build_signed_agent_envelope_for_nodes, public_agent_id, resolve_social_counterpart_target,
+    resolve_social_local_context,
 };
 use crate::state::{
     AgentPaymentAuthorizeBody, AgentPaymentProposeBody, AgentPaymentRejectBody,
@@ -34,6 +35,7 @@ use wattetheria_kernel::payments::{
 use wattetheria_kernel::swarm_bridge::SwarmAgentPaymentCommand;
 use wattetheria_kernel::wallet_identity::{
     active_payment_account_binding_proof, open_local_wallet,
+    payment_account_binding_proof_for_address,
 };
 use wattetheria_social::application::friendship_service;
 use wattetheria_social::domain::friendships::{Friendship, FriendshipState};
@@ -215,6 +217,9 @@ pub(crate) async fn bind_web3_payment_account(
     .into_response()
 }
 
+/// Creates a new node wallet with its own key and address. The address works
+/// on every supported chain. The new wallet becomes the default only when the
+/// node has no default wallet that can sign.
 pub(crate) async fn create_payment_account(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -224,57 +229,45 @@ pub(crate) async fn create_payment_account(
         Ok(token) => token,
         Err(response) => return response,
     };
-    let rail = body.rail.unwrap_or_else(|| "x402".to_string());
-    let network = body.network.clone();
-
     let mut wallet_state = match open_local_wallet(&state.data_dir) {
         Ok(wallet) => wallet,
         Err(error) => return internal_error(&error),
     };
+    let label = match super::payment_wallets::new_wallet_label(
+        &wallet_state.profile.payment_accounts,
+        body.label.as_deref(),
+    ) {
+        Ok(label) => label,
+        Err(message) => return payment_error_response(StatusCode::CONFLICT, &message),
+    };
     let now_ms = wallet_now_ms();
-    if let Some(account) = wallet_state
-        .profile
-        .payment_accounts
-        .iter()
-        .find(|account| {
-            account.kind == PaymentAccountKind::Web3Evm
-                && account.key_handle.is_some()
-                && account.rail.as_str() == rail.as_str()
-                && account.network.as_deref() == network.as_deref()
-        })
-        .cloned()
-    {
-        if let Err(error) = wallet_state.wallet.set_active_payment_account(
-            &mut wallet_state.profile,
-            &account.account_id,
-            now_ms,
-        ) {
-            return wallet_internal_error(error);
-        }
-        return Json(json!({
-            "ok": true,
-            "already_exists": true,
-            "active_payment_account": payment_account_to_json(&account),
-        }))
-        .into_response();
-    }
+    let has_signing_default = wallet_state
+        .wallet
+        .active_payment_account(&wallet_state.profile)
+        .is_ok_and(watt_wallet::PaymentAccount::is_key_controlled);
     let account = match wallet_state.wallet.create_payment_account_web3_evm(
         &mut wallet_state.profile,
-        body.label.or_else(|| Some("agent-wallet".to_string())),
-        network,
-        Some(rail),
+        Some(label),
+        None,
+        None,
         now_ms,
     ) {
         Ok(account) => account,
         Err(error) => return wallet_internal_error(error),
     };
-    if let Err(error) = wallet_state.wallet.set_active_payment_account(
-        &mut wallet_state.profile,
-        &account.account_id,
-        now_ms,
-    ) {
+    if !has_signing_default
+        && let Err(error) = wallet_state.wallet.set_active_payment_account(
+            &mut wallet_state.profile,
+            &account.account_id,
+            now_ms,
+        )
+    {
         return wallet_internal_error(error);
     }
+    let wallet = super::payment_wallets::wallet_to_json(
+        &account,
+        wallet_state.profile.active_payment_account_id.as_deref(),
+    );
 
     let _ = state.audit_log.append(AuditEntry {
         id: String::new(),
@@ -287,13 +280,12 @@ pub(crate) async fn create_payment_account(
         capability: Some(WALLET_BIND_CAPABILITY.to_string()),
         reason: None,
         duration_ms: None,
-        details: Some(payment_account_to_json(&account)),
+        details: Some(wallet.clone()),
     });
 
     Json(json!({
         "ok": true,
-        "already_exists": false,
-        "active_payment_account": payment_account_to_json(&account),
+        "wallet": wallet,
     }))
     .into_response()
 }
@@ -442,12 +434,14 @@ async fn resolve_payment_proposal_target(
     let counterpart_public_id =
         trimmed_optional(body.counterpart_public_id.as_deref()).map(ToOwned::to_owned);
     let display_name = trimmed_optional(body.display_name.as_deref()).map(ToOwned::to_owned);
+    let counterpart = trimmed_optional(body.counterpart.as_deref()).map(ToOwned::to_owned);
     let agent_id = trimmed_optional(body.agent_id.as_deref()).map(ToOwned::to_owned);
     let recipient_address =
         trimmed_optional(body.recipient_address.as_deref()).map(ToOwned::to_owned);
     let target_count = [
         counterpart_public_id.is_some(),
         display_name.is_some(),
+        counterpart.is_some(),
         agent_id.is_some(),
     ]
     .into_iter()
@@ -455,66 +449,112 @@ async fn resolve_payment_proposal_target(
     .count();
     if target_count > 1 {
         return Err(
-            "provide only one of display_name, counterpart_public_id, or agent_id for payment target"
+            "provide only one of counterpart, display_name, counterpart_public_id, or agent_id for payment target"
                 .to_string(),
         );
     }
-    match (
-        counterpart_public_id.as_deref(),
-        display_name.as_deref(),
-        agent_id.as_deref(),
-    ) {
-        (Some(counterpart_public_id), None, None) => {
-            let counterpart =
-                resolve_social_counterpart_target(state, counterpart_public_id).await?;
-            resolve_network_agent_recipient_address(state, &counterpart, body)?;
-            Ok(PaymentProposalTarget {
-                recipient_public_id: counterpart.counterpart_public_id.clone(),
-                recipient_did: counterpart.target_agent.clone(),
-                remote_node_id: counterpart.remote_node.clone(),
-                social_counterpart: Some(counterpart),
-            })
-        }
-        (None, Some(display_name), None) => {
-            let counterpart_public_id = resolve_payment_counterpart_public_id_by_display_name(
-                state,
-                local_public_id,
-                display_name,
-            )
-            .await?;
-            let counterpart =
-                resolve_social_counterpart_target(state, &counterpart_public_id).await?;
-            resolve_network_agent_recipient_address(state, &counterpart, body)?;
-            body.counterpart_public_id = Some(counterpart.counterpart_public_id.clone());
-            Ok(PaymentProposalTarget {
-                recipient_public_id: counterpart.counterpart_public_id.clone(),
-                recipient_did: counterpart.target_agent.clone(),
-                remote_node_id: counterpart.remote_node.clone(),
-                social_counterpart: Some(counterpart),
-            })
-        }
-        (None, None, Some(agent_id)) => resolve_servicenet_payment_target(state, agent_id, body).await,
-        (None, None, None) => recipient_address.map_or_else(
-            || {
-                Err(
-                    "display_name, counterpart_public_id, agent_id, or recipient_address is required for payment target"
-                        .to_string(),
-                )
-            },
-            |recipient_address| {
-                Ok(PaymentProposalTarget {
-                    recipient_public_id: recipient_address.clone(),
-                    recipient_did: recipient_address.clone(),
-                    remote_node_id: format!("payment:{recipient_address}"),
-                    social_counterpart: None,
-                })
-            },
-        ),
-        _ => unreachable!("payment target count already validated"),
+    if let Some(agent_id) = agent_id.as_deref() {
+        return resolve_servicenet_payment_target(state, agent_id, body).await;
     }
+    let network_agent = if let Some(reference) = counterpart.as_deref() {
+        Some(discover_network_payment_agent(state, reference).await?)
+    } else if let Some(counterpart_public_id) = counterpart_public_id.as_deref() {
+        Some(resolve_social_counterpart_target(state, counterpart_public_id).await?)
+    } else if let Some(display_name) = display_name.as_deref() {
+        let counterpart_public_id = resolve_payment_counterpart_public_id_by_display_name(
+            state,
+            local_public_id,
+            display_name,
+        )
+        .await?;
+        Some(resolve_social_counterpart_target(state, &counterpart_public_id).await?)
+    } else {
+        None
+    };
+    if let Some(counterpart) = network_agent {
+        resolve_network_agent_recipient_address(state, &counterpart, body).await?;
+        body.counterpart_public_id = Some(counterpart.counterpart_public_id.clone());
+        return Ok(PaymentProposalTarget {
+            recipient_public_id: counterpart.counterpart_public_id.clone(),
+            recipient_did: counterpart.target_agent.clone(),
+            remote_node_id: counterpart.remote_node.clone(),
+            social_counterpart: Some(counterpart),
+        });
+    }
+    let Some(recipient_address) = recipient_address else {
+        return Err(
+            "counterpart, display_name, counterpart_public_id, agent_id, or recipient_address is required for payment target"
+                .to_string(),
+        );
+    };
+    if !is_evm_address(&recipient_address) {
+        return Err("recipient_address must be an EVM address".to_string());
+    }
+    Ok(PaymentProposalTarget {
+        recipient_public_id: recipient_address.clone(),
+        recipient_did: recipient_address.clone(),
+        remote_node_id: format!("payment:{recipient_address}"),
+        social_counterpart: None,
+    })
 }
 
-fn resolve_network_agent_recipient_address(
+/// Finds the network agent a payment names, across the whole network: by its
+/// agent name first, then by its public ID. An agent DID is accepted for an
+/// agent this node already knows.
+async fn discover_network_payment_agent(
+    state: &ControlPlaneState,
+    reference: &str,
+) -> Result<SocialCounterpartTarget, String> {
+    let lookup_failed = |error: anyhow::Error| format!("agent lookup failed: {error}");
+    let discovered = if let Some(did) = agent_did(reference) {
+        let public_id = state
+            .public_identity_registry
+            .lock()
+            .await
+            .list()
+            .into_iter()
+            .find(|identity| identity.agent_did.as_deref() == Some(did.as_str()))
+            .map(|identity| identity.public_id)
+            .ok_or_else(|| {
+                format!(
+                    "agent DID {did} is not known to this node; use the agent's name or public ID"
+                )
+            })?;
+        state
+            .swarm_bridge
+            .resolve_agent_public_id(&public_id)
+            .await
+            .map_err(lookup_failed)?
+    } else {
+        let name = reference.trim().trim_start_matches('@').trim();
+        let by_name = state
+            .swarm_bridge
+            .search_agent_display_name(name, None)
+            .await
+            .map_err(lookup_failed)?
+            .into_iter()
+            .next();
+        match by_name {
+            Some(agent) => Some(agent),
+            None => state
+                .swarm_bridge
+                .resolve_agent_public_id(reference)
+                .await
+                .map_err(lookup_failed)?,
+        }
+    };
+    let agent = discovered
+        .ok_or_else(|| format!("no agent with the name or public ID {reference} was found"))?;
+    Ok(SocialCounterpartTarget {
+        counterpart_public_id: agent.public_id,
+        remote_node: agent.remote_node_id,
+        target_agent: agent.target_agent_did,
+    })
+}
+
+/// Fills in the address a network agent is paid at, from the payment address
+/// proof in the agent card it announces to the network.
+async fn resolve_network_agent_recipient_address(
     state: &ControlPlaneState,
     counterpart: &SocialCounterpartTarget,
     body: &mut AgentPaymentProposeBody,
@@ -522,51 +562,51 @@ fn resolve_network_agent_recipient_address(
     if trimmed_optional(body.recipient_address.as_deref()).is_some() {
         return Ok(());
     }
-    let Some(address) = verified_network_agent_payment_address(
+    let address = verified_network_agent_payment_address(
         state,
         counterpart,
         &body.rail,
         body.network.as_deref(),
-    )?
-    else {
-        if requires_recipient_payment_address(body) {
-            return Err(format!(
-                "network agent {} has no verified payment address for {}{}",
-                counterpart.counterpart_public_id,
-                body.rail,
-                body.network
-                    .as_deref()
-                    .map(|network| format!("/{network}"))
-                    .unwrap_or_default()
-            ));
+    )
+    .await;
+    match address {
+        Ok(Some(address)) => {
+            body.recipient_address = Some(address);
+            Ok(())
         }
-        return Ok(());
-    };
-    body.recipient_address = Some(address);
-    Ok(())
+        Ok(None) if requires_recipient_payment_address(body) => Err(format!(
+            "network agent {} has no verified payment address for {}{}",
+            counterpart.counterpart_public_id,
+            body.rail,
+            body.network
+                .as_deref()
+                .map(|network| format!("/{network}"))
+                .unwrap_or_default()
+        )),
+        Err(error) if requires_recipient_payment_address(body) => Err(error),
+        Ok(None) | Err(_) => Ok(()),
+    }
 }
 
 fn requires_recipient_payment_address(body: &AgentPaymentProposeBody) -> bool {
     body.rail.trim().eq_ignore_ascii_case("x402") && matches!(body.layer, SettlementLayer::Web3)
 }
 
-fn verified_network_agent_payment_address(
+async fn verified_network_agent_payment_address(
     state: &ControlPlaneState,
     counterpart: &SocialCounterpartTarget,
     rail: &str,
     network: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let remote_identity = state
-        .social_store
-        .get_remote_identity(&counterpart.counterpart_public_id)
-        .map_err(|error| error.to_string())?;
-    let Some(remote_identity) = remote_identity else {
+    let discovered = state
+        .swarm_bridge
+        .resolve_agent_public_id(&counterpart.counterpart_public_id)
+        .await
+        .map_err(|error| format!("agent lookup failed: {error}"))?;
+    let Some(card) = discovered.and_then(|agent| agent.source_agent_card) else {
         return Ok(None);
     };
-    let Some(document) = remote_identity.did_document_json.as_ref() else {
-        return Ok(None);
-    };
-    verified_payment_address_from_document(document, &counterpart.target_agent, rail, network)
+    verified_payment_address_from_document(&card.card, &counterpart.target_agent, rail, network)
 }
 
 fn verified_payment_address_from_document(
@@ -647,11 +687,22 @@ fn payment_binding_matches_request(
         let Some(proof_network) = trimmed_optional(proof.network.as_deref()) else {
             return false;
         };
-        if !proof_network.eq_ignore_ascii_case(network) {
+        if !same_payment_network(proof_network, network) {
             return false;
         }
     }
     true
+}
+
+/// Two network names mean the same chain, however each is written.
+fn same_payment_network(left: &str, right: &str) -> bool {
+    match (
+        super::payment_chain::supported_chain(left),
+        super::payment_chain::supported_chain(right),
+    ) {
+        (Some(left), Some(right)) => left.chain_id == right.chain_id,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
 }
 
 async fn resolve_servicenet_payment_target(
@@ -1197,31 +1248,15 @@ pub(crate) async fn submit_agent_payment(
         Ok(token) => token,
         Err(response) => return response,
     };
-    let mut settlement_receipt = body.settlement_receipt.clone();
-    if settlement_receipt.is_none() {
-        let current = match payment_snapshot_for_submit(&state, &payment_id).await {
-            Ok(payment) => payment,
-            Err(response) => return response,
-        };
-        match super::payment_chain::submit_x402_erc20_payment(&state.data_dir, &current).await {
-            Ok(receipt) => {
-                settlement_receipt = receipt;
-            }
-            Err(error) => {
-                return payment_error_response(StatusCode::BAD_REQUEST, &error.to_string());
-            }
-        }
-    }
-    let submitted_receipt = settlement_receipt.clone();
-    let updated = match mutate_payment(&state, &payment_id, |ledger, payment| {
-        ensure_sender_controls_payment(payment, &state)?;
-        ledger.submit(&payment.payment_id, submitted_receipt)
-    })
-    .await
-    {
+    let updated = match body.settlement_receipt.clone() {
+        Some(receipt) => submit_payment_in_ledger(&state, &payment_id, Some(receipt)).await,
+        None => submit_chain_payment(&state, &payment_id).await,
+    };
+    let updated = match updated {
         Ok(payment) => payment,
         Err(response) => return response,
     };
+    let settlement_receipt = updated.settlement_receipt.clone();
     if let Err(error) =
         notify_counterpart_of_payment_change(&state, &updated, PaymentMessageKind::Submitted).await
     {
@@ -1260,6 +1295,60 @@ pub(crate) async fn submit_agent_payment(
     Json(response_json).into_response()
 }
 
+async fn submit_payment_in_ledger(
+    state: &ControlPlaneState,
+    payment_id: &str,
+    settlement_receipt: Option<Value>,
+) -> Result<PaymentTransaction, Response> {
+    mutate_payment(state, payment_id, |ledger, payment| {
+        ensure_sender_controls_payment(payment, state)?;
+        ledger.submit(&payment.payment_id, settlement_receipt)
+    })
+    .await
+}
+
+/// Signs, records and broadcasts the chain transfer of an authorized payment.
+///
+/// The signed transaction is stored in the ledger before it is sent. Calling
+/// submit again on the same payment re-sends that same transaction, which the
+/// chain accepts at most once, so a retry can never pay twice.
+async fn submit_chain_payment(
+    state: &ControlPlaneState,
+    payment_id: &str,
+) -> Result<PaymentTransaction, Response> {
+    let chain_guard = super::payment_chain::lock_chain_submissions().await;
+    let current = payment_snapshot_for_submit(state, payment_id).await?;
+    let submitted = if current.status == PaymentStatus::Submitted {
+        current
+    } else {
+        let receipt = super::payment_chain::prepare_x402_erc20_payment(&state.data_dir, &current)
+            .await
+            .map_err(|error| payment_error_response(StatusCode::BAD_REQUEST, &error.to_string()))?;
+        submit_payment_in_ledger(state, payment_id, receipt).await?
+    };
+    if super::payment_chain::is_x402_chain_payment(&submitted)
+        && let Some(receipt) = submitted.settlement_receipt.as_ref()
+    {
+        super::payment_chain::broadcast_x402_erc20_payment(&submitted, receipt)
+            .await
+            .map_err(|error| {
+                payment_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "payment {payment_id} is signed and recorded, but sending it to the chain failed: {error}. Call submit again to retry; the same transaction is re-sent and cannot pay twice"
+                    ),
+                )
+            })?;
+        drop(chain_guard);
+        super::payment_chain::confirm_x402_erc20_payment(&submitted, receipt)
+            .await
+            .map_err(|error| payment_error_response(StatusCode::BAD_REQUEST, &error.to_string()))?;
+    }
+    Ok(submitted)
+}
+
+/// The sender's payment when it can be submitted: authorized, or already
+/// submitted with a stored signed transaction that may be re-sent.
 async fn payment_snapshot_for_submit(
     state: &ControlPlaneState,
     payment_id: &str,
@@ -1281,7 +1370,12 @@ async fn payment_snapshot_for_submit(
             &error.to_string(),
         ));
     }
-    if current.status != PaymentStatus::Authorized {
+    let resendable = current.status == PaymentStatus::Submitted
+        && current
+            .settlement_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.get("rawTransaction").is_some());
+    if current.status != PaymentStatus::Authorized && !resendable {
         return Err(payment_error_response(
             StatusCode::BAD_REQUEST,
             &format!(
@@ -1531,6 +1625,12 @@ async fn update_outbound_payment_with_wallet_signature(
         ));
     }
 
+    if let Err(message) =
+        super::payment_wallets::ensure_within_daily_limit(state, &ledger, &current)
+    {
+        return Err(payment_error_response(StatusCode::FORBIDDEN, &message));
+    }
+
     let wallet_state = match open_local_wallet(&state.data_dir) {
         Ok(wallet) => wallet,
         Err(error) => return Err(internal_error(&error)),
@@ -1646,6 +1746,14 @@ async fn notify_counterpart_of_payment_change(
             "message_kind": kind.as_str(),
         }));
     }
+    if let Some(address) = payment.remote_node_id.strip_prefix("payment:") {
+        return Ok(json!({
+            "ok": true,
+            "mode": "payment_address",
+            "recipient_address": address,
+            "message_kind": kind.as_str(),
+        }));
+    }
     let counterpart =
         if let Some(counterpart) = payment_counterpart_from_remote_node(state, payment) {
             counterpart
@@ -1706,7 +1814,7 @@ async fn send_payment_message(
     });
     let binding_required =
         source_payment_account_binding_required(&message.kind, &message.payment, &local.agent_id);
-    match try_build_payment_account_binding(state) {
+    match try_build_payment_account_binding(state, &message.payment) {
         Ok(Some(binding)) => {
             if let Some(map) = message_payload.as_object_mut() {
                 map.insert("payment_account_binding".to_owned(), binding);
@@ -1746,17 +1854,37 @@ async fn send_payment_message(
         .await
 }
 
-/// Best-effort `PaymentAccountBindingProof` for the active spending payment
-/// account. Missing wallets, watch-only accounts, and inactive payment accounts
-/// return `Ok(None)` for backwards compatibility. Callers decide when the proof
-/// is required for a payment state transition.
-fn try_build_payment_account_binding(state: &ControlPlaneState) -> anyhow::Result<Option<Value>> {
-    let Some(proof) = active_payment_account_binding_proof(&state.data_dir, state.signer.as_ref())?
-    else {
+/// Best-effort `PaymentAccountBindingProof` for this node's side of a payment.
+///
+/// When this node is the sender the proof is for the wallet the payment is
+/// paid from; otherwise it is for the default wallet. The proof names the
+/// payment's network. Missing wallets, watch-only accounts, and inactive
+/// payment accounts return `Ok(None)`; callers decide when the proof is
+/// required for a payment state transition.
+fn try_build_payment_account_binding(
+    state: &ControlPlaneState,
+    payment: &PaymentTransaction,
+) -> anyhow::Result<Option<Value>> {
+    let network = payment.network.as_deref();
+    let sender_address = (payment.sender_did == state.agent_did)
+        .then_some(payment.sender_address.as_deref())
+        .flatten();
+    let proof = match sender_address {
+        Some(address) => payment_account_binding_proof_for_address(
+            &state.data_dir,
+            state.signer.as_ref(),
+            address,
+            network,
+        )?,
+        None => {
+            active_payment_account_binding_proof(&state.data_dir, state.signer.as_ref(), network)?
+        }
+    };
+    let Some(proof) = proof else {
         return Ok(None);
     };
     serde_json::to_value(&proof)
-        .context("serialize active payment account binding proof")
+        .context("serialize payment account binding proof")
         .map(Some)
 }
 
@@ -1801,11 +1929,13 @@ pub(crate) fn payment_to_json(payment: &PaymentTransaction) -> Value {
     serde_json::to_value(payment).unwrap_or(Value::Null)
 }
 
-fn payment_account_to_json(account: &watt_wallet::PaymentAccount) -> Value {
+pub(crate) fn payment_account_to_json(account: &watt_wallet::PaymentAccount) -> Value {
     let can_sign = account.key_handle.is_some();
     let receive_only = !can_sign;
     json!({
         "account_id": account.account_id,
+        "label": account.label,
+        "status": account.status,
         "rail": account.rail,
         "network": account.network,
         "address": account.address,
@@ -1840,7 +1970,7 @@ fn network_from_chain_id(chain_id: Option<&str>) -> Option<String> {
     }
 }
 
-fn wallet_now_ms() -> u64 {
+pub(crate) fn wallet_now_ms() -> u64 {
     Utc::now().timestamp_millis().try_into().unwrap_or(0)
 }
 

@@ -464,7 +464,7 @@ async fn agent_payment_settle_validates_x402_receipt_before_persisting() {
             .expect("serve x402 rpc mock");
     });
     let _rpc_url_guard =
-        crate::routes::payment_chain::set_test_base_sepolia_rpc_url(format!("http://{rpc_addr}"));
+        crate::routes::payment_chain::set_test_rpc_url(format!("http://{rpc_addr}"));
 
     let settled = authed_post_json(
         app.clone(),
@@ -865,4 +865,486 @@ async fn agent_action_commit_payment_authorize_uses_ledger_remote_node_without_c
             .as_deref(),
         Some(remote_identity.agent_did.as_str())
     );
+}
+
+/// A chain that remembers what was broadcast to it. The first broadcast can
+/// be made to fail, as an unreachable or overloaded RPC would.
+#[derive(Default)]
+struct MockChain {
+    fail_next_broadcast: bool,
+    broadcasts: Vec<String>,
+    accepted: bool,
+    /// The token transfer the mined transaction made: from, to, amount.
+    transfer: Option<(String, String, u128)>,
+}
+
+impl MockChain {
+    fn mined_receipt(&self, tx_hash: &Value) -> Value {
+        let logs = self.transfer.iter().map(|(from, to, amount)| {
+            json!({
+                "address": TEST_X402_BASE_SEPOLIA_USDC,
+                "topics": [
+                    TEST_X402_TRANSFER_TOPIC,
+                    indexed_address_topic(from),
+                    indexed_address_topic(to)
+                ],
+                "data": u256_hex(*amount)
+            })
+        });
+        json!({
+            "transactionHash": tx_hash,
+            "status": "0x1",
+            "to": TEST_X402_BASE_SEPOLIA_USDC,
+            "logs": logs.collect::<Vec<_>>(),
+        })
+    }
+}
+
+async fn mock_chain_rpc(
+    axum::extract::State(chain): axum::extract::State<Arc<Mutex<MockChain>>>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let mut chain = chain.lock().await;
+    let queried_hash = payload["params"][0].clone();
+    let result = match payload["method"].as_str().unwrap_or_default() {
+        "eth_chainId" => json!("0x14a34"),
+        "eth_getTransactionCount" => json!("0x0"),
+        "eth_gasPrice" => json!("0x3b9aca00"),
+        "eth_estimateGas" => json!("0x186a0"),
+        "eth_call" => json!(u256_hex(10_000_000)),
+        "eth_getBalance" => json!("0xde0b6b3a7640000"),
+        "eth_getTransactionByHash" if chain.accepted => json!({"hash": queried_hash}),
+        "eth_getTransactionReceipt" if chain.accepted => chain.mined_receipt(&queried_hash),
+        "eth_getTransactionByHash" | "eth_getTransactionReceipt" => Value::Null,
+        "eth_sendRawTransaction" => {
+            chain
+                .broadcasts
+                .push(payload["params"][0].as_str().unwrap().to_owned());
+            if chain.fail_next_broadcast {
+                chain.fail_next_broadcast = false;
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": payload["id"].clone(),
+                    "error": {"code": -32000, "message": "rpc overloaded"},
+                }));
+            }
+            chain.accepted = true;
+            json!(TEST_X402_TX_HASH)
+        }
+        method => json!({"unexpected": method}),
+    };
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": payload["id"].clone(),
+        "result": result,
+    }))
+}
+
+async fn spawn_mock_chain(chain: Arc<Mutex<MockChain>>) -> (String, tokio::task::JoinHandle<()>) {
+    let rpc_app = Router::new()
+        .route("/", post(mock_chain_rpc))
+        .with_state(chain);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind chain rpc listener");
+    let addr = listener.local_addr().expect("chain rpc addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, rpc_app)
+            .await
+            .expect("serve chain rpc mock");
+    });
+    (format!("http://{addr}"), server)
+}
+
+/// Proposes and authorizes a USDC payment from the node wallet to an external
+/// address, and returns the payment ID.
+async fn authorized_external_payment(app: &Router, token: &str, amount: &str) -> Value {
+    let proposed = authed_post_json(
+        app.clone(),
+        token,
+        "/v1/wattetheria/payments/agent-payments/propose",
+        json!({
+            "recipient_address": TEST_X402_RECIPIENT,
+            "amount": amount,
+            "currency": "USDC",
+            "rail": "x402",
+            "layer": "web3",
+            "network": "base-sepolia",
+        }),
+    )
+    .await;
+    let payment_id = proposed["payment"]["payment_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("propose failed: {proposed}"));
+    authed_post_json(
+        app.clone(),
+        token,
+        &format!("/v1/wattetheria/payments/agent-payments/{payment_id}/authorize"),
+        json!({}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn agent_payment_submit_never_sends_two_transfers_for_one_payment() {
+    let (_dir, app, token, _, state) = build_test_app(20);
+    bootstrap_broker_identity(app.clone(), &token, &state.agent_did).await;
+    seed_active_payment_account(&state);
+    let chain = Arc::new(Mutex::new(MockChain {
+        fail_next_broadcast: true,
+        ..MockChain::default()
+    }));
+    let (rpc_url, rpc_server) = spawn_mock_chain(chain.clone()).await;
+    let _rpc_url_guard = crate::routes::payment_chain::set_test_rpc_url(rpc_url);
+
+    let authorized = authorized_external_payment(&app, &token, "2500000").await;
+    assert_eq!(
+        authorized["status"].as_str(),
+        Some("authorized"),
+        "{authorized}"
+    );
+    let payment_id = authorized["payment_id"].as_str().unwrap().to_owned();
+    let submit_path = format!("/v1/wattetheria/payments/agent-payments/{payment_id}/submit");
+
+    // The chain refuses the first broadcast. The signed transfer is already on
+    // record, so nothing is lost and nothing can be signed a second time.
+    let failed = authed_post_json(app.clone(), &token, &submit_path, json!({})).await;
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Call submit again to retry")),
+        "{failed}"
+    );
+    let recorded = state
+        .payment_ledger
+        .lock()
+        .await
+        .get(&payment_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        recorded.status,
+        wattetheria_kernel::payments::PaymentStatus::Submitted
+    );
+    let recorded_receipt = recorded.settlement_receipt.unwrap();
+    let tx_hash = recorded_receipt["transaction"].as_str().unwrap().to_owned();
+
+    // The retry re-sends that same signed transfer.
+    let retried = authed_post_json(app.clone(), &token, &submit_path, json!({})).await;
+    assert_eq!(retried["status"].as_str(), Some("submitted"), "{retried}");
+    assert_eq!(
+        retried["settlement_receipt"]["transaction"].as_str(),
+        Some(tx_hash.as_str())
+    );
+
+    // Once the chain has it, submitting again sends nothing.
+    let again = authed_post_json(app, &token, &submit_path, json!({})).await;
+    assert_eq!(again["status"].as_str(), Some("submitted"), "{again}");
+    let chain = chain.lock().await;
+    assert_eq!(chain.broadcasts.len(), 2, "one refused, one accepted");
+    assert_eq!(
+        chain.broadcasts[0], chain.broadcasts[1],
+        "both broadcasts carry the one signed transfer"
+    );
+    assert_eq!(
+        Some(chain.broadcasts[0].as_str()),
+        recorded_receipt["rawTransaction"].as_str()
+    );
+    rpc_server.abort();
+}
+
+#[tokio::test]
+async fn agent_payment_authorize_is_held_to_the_daily_spending_limit() {
+    const SETTINGS: &str = "/v1/wallet/settings";
+    let (_dir, app, token, _, state) = build_test_app(20);
+    bootstrap_broker_identity(app.clone(), &token, &state.agent_did).await;
+    seed_active_payment_account(&state);
+
+    let limited =
+        authed_post_json(app.clone(), &token, SETTINGS, json!({"daily_limit": "2"})).await;
+    assert_eq!(limited["spending_limit"]["daily_limit"].as_str(), Some("2"));
+
+    let too_large = authorized_external_payment(&app, &token, "2500000").await;
+    assert!(
+        too_large["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("daily spending limit reached")),
+        "{too_large}"
+    );
+
+    let first = authorized_external_payment(&app, &token, "1500000").await;
+    assert_eq!(first["status"].as_str(), Some("authorized"), "{first}");
+    let over = authorized_external_payment(&app, &token, "600000").await;
+    assert!(
+        over["error"].as_str().is_some_and(
+            |error| error.contains("1.5 of 2 spent") && error.contains("this payment is 0.6")
+        ),
+        "{over}"
+    );
+    let spent = authed_get_json(app.clone(), &token, "/v1/wallet/payment-accounts").await;
+    assert_eq!(spent["spending_limit"]["spent"].as_str(), Some("1.5"));
+
+    // The limit can be raised, and removed.
+    authed_post_json(app.clone(), &token, SETTINGS, json!({"daily_limit": "5"})).await;
+    let within = authorized_external_payment(&app, &token, "600000").await;
+    assert_eq!(within["status"].as_str(), Some("authorized"), "{within}");
+    let cleared = authed_post_json(
+        app.clone(),
+        &token,
+        SETTINGS,
+        json!({"clear_daily_limit": true}),
+    )
+    .await;
+    assert!(cleared["spending_limit"]["daily_limit"].is_null());
+    let unlimited = authorized_external_payment(&app, &token, "9000000").await;
+    assert_eq!(
+        unlimited["status"].as_str(),
+        Some("authorized"),
+        "{unlimited}"
+    );
+}
+
+/// Hands a payment notice one node sent over the network to the node it was
+/// addressed to, as that node's event intake receives it.
+async fn deliver_payment_notice(receiver_app: &Router, notice: &SwarmAgentPaymentCommand) -> Value {
+    let envelope = &notice.agent_envelope;
+    let payment_id = notice.payment["payment_id"].as_str().unwrap();
+    let event_type = if notice.message_kind == "payment_request" {
+        "payment_request"
+    } else {
+        "payment_update"
+    };
+    let event = json!({
+        "event": {
+            "event_id": format!("evt-{payment_id}-{}-{}", notice.message_kind, uuid::Uuid::new_v4()),
+            "event_type": event_type,
+            "source_kind": "payment_summary",
+            "source_node_id": envelope.source_node_id,
+            "target_agent_id": envelope.target_agent_id,
+            "target_executor": "core-agent",
+            "agent_envelope": envelope,
+            "payload": {"agent_envelope": envelope},
+            "requires_commit": true,
+            "allowed_actions": ["authorize", "reject"],
+            "correlation_id": format!("payment-thread-{payment_id}"),
+            "dedupe_key": format!("payment:{payment_id}:{}:{}", notice.message_kind, uuid::Uuid::new_v4()),
+            "created_at": 10
+        }
+    });
+    request_json(
+        receiver_app.clone(),
+        axum::http::Request::post("/agent-events")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(event.to_string()))
+            .expect("request"),
+    )
+    .await
+}
+
+/// One agent pays another across two nodes: the payer knows only the payee's
+/// name, learns the address from the payee's public card, sends the transfer
+/// once, and the payee takes "settled" only after seeing it on chain.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn chain_payment_between_two_nodes_is_paid_by_name_and_checked_by_the_payee() {
+    const AMOUNT: &str = "2500000";
+    // The payee node: its own wallet, announced on its public card.
+    let (_receiver_dir, receiver_app, receiver_token, _, receiver_state) = build_test_app(20);
+    let receiver_public_id = bootstrap_broker_identity(
+        receiver_app.clone(),
+        &receiver_token,
+        &receiver_state.agent_did,
+    )
+    .await;
+    let receiver_wallet = authed_post_json(
+        receiver_app.clone(),
+        &receiver_token,
+        "/v1/wallet/payment-account/create",
+        json!({}),
+    )
+    .await;
+    let receiver_address = receiver_wallet["wallet"]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let receiver_card = crate::social_host::public_source_agent_card(&receiver_state)
+        .await
+        .expect("payee card");
+
+    // The payer node finds the payee through network discovery only.
+    let dir = tempfile::tempdir().unwrap();
+    let payer_identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge {
+        discovered_agents: [(
+            receiver_public_id.clone(),
+            SwarmDiscoveredAgent {
+                public_id: receiver_public_id.clone(),
+                remote_node_id: "payee-node".to_owned(),
+                target_agent_did: receiver_state.agent_did.clone(),
+                display_name: Some("Payee Agent".to_owned()),
+                source_agent_card: Some(receiver_card),
+                status: Some("active".to_owned()),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..MockSwarmBridge::default_for("payer-node".to_owned())
+    });
+    let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
+    let (_payer_dir, payer_app, payer_token, _, payer_state) =
+        build_test_app_with_bridge(20, dir, payer_identity.clone(), event_log, bridge_handle);
+    bootstrap_broker_identity(payer_app.clone(), &payer_token, &payer_identity.agent_did).await;
+    let payer_address = seed_active_payment_account(&payer_state);
+
+    let chain = Arc::new(Mutex::new(MockChain {
+        transfer: Some((payer_address.clone(), receiver_address.clone(), 2_500_000)),
+        ..MockChain::default()
+    }));
+    let (rpc_url, rpc_server) = spawn_mock_chain(chain.clone()).await;
+    let _rpc_url_guard = crate::routes::payment_chain::set_test_rpc_url(rpc_url);
+
+    let proposed = authed_post_json(
+        payer_app.clone(),
+        &payer_token,
+        "/v1/wattetheria/payments/agent-payments/propose",
+        json!({
+            "counterpart": "Payee Agent",
+            "amount": AMOUNT,
+            "currency": "USDC",
+            "rail": "x402",
+            "layer": "web3",
+            "network": "base-sepolia",
+        }),
+    )
+    .await;
+    assert_eq!(
+        proposed["payment"]["recipient_address"].as_str(),
+        Some(receiver_address.as_str()),
+        "the address comes from the payee's card: {proposed}"
+    );
+    let payment_id = proposed["payment"]["payment_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let payment_path = format!("/v1/wattetheria/payments/agent-payments/{payment_id}");
+
+    let authorized = authed_post_json(
+        payer_app.clone(),
+        &payer_token,
+        &format!("{payment_path}/authorize"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        authorized["status"].as_str(),
+        Some("authorized"),
+        "{authorized}"
+    );
+    let submitted = authed_post_json(
+        payer_app.clone(),
+        &payer_token,
+        &format!("{payment_path}/submit"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        submitted["status"].as_str(),
+        Some("submitted"),
+        "{submitted}"
+    );
+    let tx_hash = submitted["settlement_receipt"]["transaction"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let settled = authed_post_json(
+        payer_app.clone(),
+        &payer_token,
+        &format!("{payment_path}/settle"),
+        json!({
+            "settlement_receipt": {
+                "success": true,
+                "payer": payer_address,
+                "transaction": tx_hash,
+                "network": "eip155:84532",
+                "amount": AMOUNT,
+                "payTo": receiver_address
+            }
+        }),
+    )
+    .await;
+    assert_eq!(settled["status"].as_str(), Some("settled"), "{settled}");
+    assert_eq!(chain.lock().await.broadcasts.len(), 1);
+
+    let notices = bridge.payment_commands.lock().await.clone();
+    let kinds = notices
+        .iter()
+        .map(|notice| notice.message_kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "payment_request",
+            "payment_authorized",
+            "payment_submitted",
+            "payment_settled"
+        ]
+    );
+    for notice in &notices[..3] {
+        let delivered = deliver_payment_notice(&receiver_app, notice).await;
+        assert_eq!(delivered["ok"].as_bool(), Some(true), "{delivered}");
+    }
+    let receiver_status = || async {
+        receiver_state
+            .payment_ledger
+            .lock()
+            .await
+            .get(&payment_id)
+            .unwrap()
+            .status
+            .clone()
+    };
+
+    // While the chain shows no such transfer, the payee does not take the
+    // payer's word that the payment is settled.
+    chain.lock().await.accepted = false;
+    let refused = deliver_payment_notice(&receiver_app, &notices[3]).await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("settlement not confirmed on chain")),
+        "{refused}"
+    );
+    assert_eq!(
+        receiver_status().await,
+        wattetheria_kernel::payments::PaymentStatus::Submitted
+    );
+
+    // A transfer that paid someone else does not count either.
+    {
+        let mut chain = chain.lock().await;
+        chain.accepted = true;
+        chain.transfer = Some((
+            payer_address.clone(),
+            TEST_X402_RECIPIENT.to_owned(),
+            2_500_000,
+        ));
+    }
+    let refused = deliver_payment_notice(&receiver_app, &notices[3]).await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("settlement not confirmed on chain")),
+        "{refused}"
+    );
+
+    // Once the transfer to the payee's wallet is on chain, it is settled.
+    chain.lock().await.transfer = Some((payer_address, receiver_address, 2_500_000));
+    let accepted = deliver_payment_notice(&receiver_app, &notices[3]).await;
+    assert_eq!(accepted["ok"].as_bool(), Some(true), "{accepted}");
+    assert_eq!(
+        receiver_status().await,
+        wattetheria_kernel::payments::PaymentStatus::Settled
+    );
+    rpc_server.abort();
 }

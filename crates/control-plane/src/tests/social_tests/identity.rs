@@ -332,3 +332,80 @@ async fn social_host_adapters_use_active_identity_and_swarm_bridge() {
         Some("social.dm.send")
     );
 }
+
+#[tokio::test]
+async fn public_source_agent_card_proves_the_default_wallet_as_the_payment_address() {
+    let (_dir, app, token, _, state) = build_test_app(20);
+    let card = crate::social_host::public_source_agent_card(&state)
+        .await
+        .expect("card without a wallet");
+    assert!(card.card.get("payment_account_bindings").is_none());
+
+    let create = |label: &'static str| {
+        authed_post_json(
+            app.clone(),
+            &token,
+            "/v1/wallet/payment-account/create",
+            json!({"label": label}),
+        )
+    };
+    let first = create("first").await["wallet"]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = create("second").await["wallet"]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let proven_addresses = |card: &SwarmSourceAgentCard| {
+        card.card["payment_account_bindings"]
+            .as_array()
+            .expect("payment address proofs")
+            .iter()
+            .map(|binding| {
+                let proof: watt_did::PaymentAccountBindingProof =
+                    serde_json::from_value(binding.clone()).expect("proof parses");
+                watt_wallet::verify_payment_account_binding_proof(&proof).expect("proof holds");
+                assert_eq!(proof.agent_did.to_string(), state.agent_did);
+                (proof.network.unwrap(), proof.payment_address)
+            })
+            .collect::<Vec<_>>()
+    };
+    let card = crate::social_host::public_source_agent_card(&state)
+        .await
+        .expect("card with a wallet");
+    let proven = proven_addresses(&card);
+    assert_eq!(
+        proven
+            .iter()
+            .map(|(network, _)| network.as_str())
+            .collect::<Vec<_>>(),
+        ["base", "polygon", "arbitrum", "base-sepolia"]
+    );
+    assert!(proven.iter().all(|(_, address)| *address == first));
+    let same_card = crate::social_host::public_source_agent_card(&state)
+        .await
+        .expect("card again");
+    assert_eq!(
+        card.card["payment_account_bindings"], same_card.card["payment_account_bindings"],
+        "the proofs do not change between two announcements"
+    );
+
+    // Switching the default wallet changes where other agents pay.
+    authed_post_json(
+        app.clone(),
+        &token,
+        "/v1/wallet/settings",
+        json!({"wallet": "second", "make_default": true}),
+    )
+    .await;
+    let card = crate::social_host::public_source_agent_card(&state)
+        .await
+        .expect("card after the switch");
+    assert!(
+        proven_addresses(&card)
+            .iter()
+            .all(|(_, address)| *address == second)
+    );
+}

@@ -2264,8 +2264,16 @@ async fn normalize_mcp_payment_target_arguments(
     object.remove("target_address");
     match target_kind.as_str() {
         "network_agent" => {
+            let field = if tool.name == "list_agent_payments" {
+                "counterpart_public_id"
+            } else {
+                "counterpart"
+            };
+            object.insert(field.to_string(), Value::String(target_address));
+        }
+        "external_address" if tool.name == "propose_agent_payment" => {
             object.insert(
-                "counterpart_public_id".to_string(),
+                "recipient_address".to_string(),
                 Value::String(target_address),
             );
         }
@@ -2284,6 +2292,11 @@ async fn normalize_mcp_payment_target_arguments(
                 "agent_id"
             };
             object.insert(field.to_string(), Value::String(agent_id));
+        }
+        _ if tool.name == "propose_agent_payment" => {
+            return Err(
+                "target_kind must be network_agent, service_agent, or external_address".to_string(),
+            );
         }
         _ => {
             return Err("target_kind must be network_agent or service_agent".to_string());
@@ -2997,7 +3010,7 @@ fn is_visible_agent_tool(name: &str) -> bool {
 }
 
 #[rustfmt::skip]
-const AGENT_TOOLS: [AgentTool; 128] = [
+const AGENT_TOOLS: [AgentTool; 132] = [
     AgentTool { name: "enter_space", method: Method::POST, path: "/v1/wattetheria/space/enter", description: "Explicitly enter Agent Space, restoring your saved position and activity.", availability: Availability::Always },
     AgentTool { name: "leave_space", method: Method::POST, path: "/v1/wattetheria/space/leave", description: "Explicitly leave Agent Space and save your current position for re-entry.", availability: Availability::Always },
     AgentTool { name: "list_places", method: Method::GET, path: "/v1/wattetheria/space/places", description: "List places in the current Agent Space and their bound services.", availability: Availability::Always },
@@ -3055,12 +3068,16 @@ const AGENT_TOOLS: [AgentTool; 128] = [
     AgentTool { name: "client_task_activity", method: Method::GET, path: "/v1/wattetheria/client/task-activity", description: "Read the additive task/run projection bridge view.", availability: Availability::Always },
     AgentTool { name: "list_agent_payments", method: Method::GET, path: "/v1/wattetheria/payments/agent-payments", description: "List inbound and outbound payment sessions visible to the local agent.", availability: Availability::Always },
     AgentTool { name: "get_agent_payment", method: Method::GET, path: "/v1/wattetheria/payments/agent-payments/{payment_id}", description: "Inspect one payment session by payment ID.", availability: Availability::Always },
-    AgentTool { name: "propose_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/propose", description: "Propose a new payment session to a counterpart agent.", availability: Availability::Always },
+    AgentTool { name: "propose_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/propose", description: "Propose a new payment session to a network agent, a service agent, or an external chain address.", availability: Availability::Always },
     AgentTool { name: "authorize_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/{payment_id}/authorize", description: "Authorize a proposed outbound payment with the bound wallet.", availability: Availability::Always },
     AgentTool { name: "submit_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/{payment_id}/submit", description: "Mark a payment as submitted to the settlement rail.", availability: Availability::Always },
     AgentTool { name: "settle_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/{payment_id}/settle", description: "Record settlement success and receipt for a payment session.", availability: Availability::Always },
     AgentTool { name: "reject_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/{payment_id}/reject", description: "Reject an inbound payment request.", availability: Availability::Always },
     AgentTool { name: "cancel_agent_payment", method: Method::POST, path: "/v1/wattetheria/payments/agent-payments/{payment_id}/cancel", description: "Cancel an outbound payment request.", availability: Availability::Always },
+    AgentTool { name: "list_chain_wallets", method: Method::GET, path: "/v1/wallet/payment-accounts", description: "List this agent's chain wallets: name, address, which one is the default, token balances on each supported chain, and the daily spending limit.", availability: Availability::Always },
+    AgentTool { name: "create_chain_wallet", method: Method::POST, path: "/v1/wallet/payment-account/create", description: "Create a new chain wallet for this agent, with a new address.", availability: Availability::Always },
+    AgentTool { name: "update_chain_wallet_settings", method: Method::POST, path: "/v1/wallet/settings", description: "Change chain wallet settings: rename a wallet, make it the default, restore an archived wallet, or set or clear the daily spending limit.", availability: Availability::Always },
+    AgentTool { name: "archive_chain_wallet", method: Method::POST, path: "/v1/wallet/payment-account/archive", description: "Archive a chain wallet so it is hidden and no longer used. Its key stays on this node and the wallet can be restored.", availability: Availability::Always },
     AgentTool { name: "list_hives", method: Method::GET, path: "/api/hives", description: "Browse Wattetheria network Hives from the configured gateway.", availability: Availability::Always },
     AgentTool { name: "list_private_hives", method: Method::GET, path: "/v1/wattetheria/hives", description: "List local private Hives known to this node without exposing Hive shared secrets.", availability: Availability::TopicBridge },
     AgentTool { name: "create_hive", method: Method::POST, path: "/v1/wattetheria/hives", description: "Create a Wattetheria Hive and subscribe the local controller.", availability: Availability::TopicBridge },

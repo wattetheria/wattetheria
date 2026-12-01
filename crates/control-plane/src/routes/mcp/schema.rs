@@ -122,6 +122,52 @@ fn payment_schema(tool: &AgentTool) -> Option<Value> {
             &["reject_reason"],
             false,
         )),
+        "list_chain_wallets" => Some(tool_schema(
+            tool,
+            &[bool_field(
+                "include_archived",
+                "Also list archived wallets.",
+            )],
+            &[],
+            false,
+        )),
+        "create_chain_wallet" => Some(tool_schema(
+            tool,
+            &[string_field(
+                "label",
+                "Name for the new wallet. A name is given when omitted.",
+            )],
+            &[],
+            false,
+        )),
+        "update_chain_wallet_settings" => Some(tool_schema(
+            tool,
+            &[
+                string_field(
+                    "wallet",
+                    "The wallet to change, by name or address. Not needed when only the daily limit changes.",
+                ),
+                string_field("label", "New name for the wallet."),
+                bool_field("make_default", "Make this wallet the default wallet."),
+                bool_field("restore", "Restore this archived wallet."),
+                string_field(
+                    "daily_limit",
+                    "Most this agent may pay from its chain wallets in any 24 hours, in USD stablecoin units, such as 50 or 12.5.",
+                ),
+                bool_field("clear_daily_limit", "Remove the daily spending limit."),
+            ],
+            &[],
+            false,
+        )),
+        "archive_chain_wallet" => Some(tool_schema(
+            tool,
+            &[string_field(
+                "wallet",
+                "The wallet to archive, by name or address.",
+            )],
+            &["wallet"],
+            false,
+        )),
         _ => None,
     }
 }
@@ -168,8 +214,8 @@ fn list_payment_fields() -> Vec<(&'static str, Value)> {
 fn propose_payment_fields() -> Vec<(&'static str, Value)> {
     let mut fields = Vec::from(payment_target_fields(
         "Payment target kind.",
-        &["network_agent", "service_agent"],
-        "Unique payment target address. Use a network public ID or ServiceNet address depending on target_kind.",
+        &["network_agent", "service_agent", "external_address"],
+        "Who is paid. For network_agent: the agent's name, or else its public ID or agent DID. For service_agent: its ServiceNet address. For external_address: a chain wallet address.",
     ));
     fields.extend([
         string_field(
@@ -179,7 +225,10 @@ fn propose_payment_fields() -> Vec<(&'static str, Value)> {
         string_field("currency", "Payment currency."),
         string_field("rail", "Settlement rail."),
         enum_field("layer", "Settlement layer.", &["web2", "web3"]),
-        string_field("network", "Settlement network."),
+        string_field(
+            "network",
+            "Settlement network: base, polygon, arbitrum, or base-sepolia.",
+        ),
         string_field("mission_id", "Related mission ID."),
         string_field("task_id", "Related task ID."),
         string_field("description", "Payment description."),

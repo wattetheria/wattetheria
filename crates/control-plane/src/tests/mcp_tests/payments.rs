@@ -41,6 +41,44 @@ fn build_payment_binding_fixture(network: &str) -> PaymentBindingFixture {
     }
 }
 
+/// A network agent as discovery returns it, with the payment address proof on
+/// the agent card it announces.
+fn discovered_payment_agent(
+    public_id: &str,
+    display_name: &str,
+    node_id: &str,
+    fixture: &PaymentBindingFixture,
+) -> SwarmDiscoveredAgent {
+    SwarmDiscoveredAgent {
+        public_id: public_id.to_owned(),
+        remote_node_id: node_id.to_owned(),
+        target_agent_did: fixture.agent_did.clone(),
+        display_name: Some(display_name.to_owned()),
+        source_agent_card: Some(SwarmSourceAgentCard {
+            agent_id: fixture.agent_did.clone(),
+            node_id: Some(node_id.to_owned()),
+            card_hash: "sha256:test".to_owned(),
+            issued_at: 1,
+            card: json!({"payment_account_bindings": [fixture.binding]}),
+            signature: None,
+        }),
+        status: Some("active".to_owned()),
+    }
+}
+
+fn bridge_with_discovered_agents(
+    local_agent_did: &str,
+    agents: Vec<SwarmDiscoveredAgent>,
+) -> Arc<MockSwarmBridge> {
+    Arc::new(MockSwarmBridge {
+        discovered_agents: agents
+            .into_iter()
+            .map(|agent| (agent.public_id.clone(), agent))
+            .collect(),
+        ..MockSwarmBridge::default_for(local_agent_did.to_owned())
+    })
+}
+
 async fn spawn_servicenet_with_binding_payment(
     payment_binding: PaymentBindingFixture,
     static_pay_to: &'static str,
@@ -297,14 +335,10 @@ async fn mcp_propose_agent_payment_prefers_servicenet_binding_over_static_pay_to
     servicenet_server.abort();
 }
 
-#[tokio::test]
-async fn mcp_propose_agent_payment_rejects_payment_address_target_kind() {
-    let (_dir, app, token, _policy, _state) = build_test_app(100);
-    let recipient_address = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
-
-    let response = mcp_request(
-        app.clone(),
-        &token,
+async fn propose_payment_to(app: Router, token: &str, target_kind: &str, target: &str) -> Value {
+    mcp_request(
+        app,
+        token,
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -312,8 +346,8 @@ async fn mcp_propose_agent_payment_rejects_payment_address_target_kind() {
             "params": {
                 "name": "propose_agent_payment",
                 "arguments": {
-                    "target_kind": "payment_address",
-                    "target_address": recipient_address,
+                    "target_kind": target_kind,
+                    "target_address": target,
                     "amount": "2",
                     "currency": "USDC",
                     "rail": "x402",
@@ -323,13 +357,130 @@ async fn mcp_propose_agent_payment_rejects_payment_address_target_kind() {
             }
         }),
     )
-    .await;
+    .await
+}
 
-    assert_eq!(response["jsonrpc"].as_str(), Some("2.0"));
+#[tokio::test]
+async fn mcp_propose_agent_payment_pays_an_external_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge_handle);
+    let recipient_address = "0x742d35Cc6634C0532925a3b844Bc454e4438f44e";
+
+    let response = propose_payment_to(app, &token, "external_address", recipient_address).await;
+
+    assert_eq!(
+        response["result"]["isError"].as_bool(),
+        Some(false),
+        "{response}"
+    );
+    let payment = &response["result"]["structuredContent"]["payment"];
+    assert_eq!(payment["status"].as_str(), Some("proposed"));
+    assert_eq!(
+        payment["recipient_address"].as_str(),
+        Some(recipient_address)
+    );
+    let payment_id = payment["payment_id"].as_str().unwrap();
+    let ledger = state.payment_ledger.lock().await;
+    assert_eq!(
+        ledger.get(payment_id).unwrap().remote_node_id,
+        format!("payment:{recipient_address}")
+    );
+    assert!(
+        bridge.payment_commands.lock().await.is_empty(),
+        "an external address is no agent, so nothing is sent to the network"
+    );
+}
+
+#[tokio::test]
+async fn mcp_propose_agent_payment_rejects_a_malformed_external_address() {
+    let (_dir, app, token, _policy, _state) = build_test_app(100);
+
+    let response = propose_payment_to(app, &token, "external_address", "not-an-address").await;
+
     assert_eq!(response["result"]["isError"].as_bool(), Some(true));
     assert_eq!(
         response["result"]["structuredContent"]["error"].as_str(),
-        Some("target_kind must be network_agent or service_agent")
+        Some("recipient_address must be an EVM address")
+    );
+}
+
+#[tokio::test]
+async fn mcp_propose_agent_payment_rejects_unknown_target_kind() {
+    let (_dir, app, token, _policy, _state) = build_test_app(100);
+
+    let response = propose_payment_to(
+        app,
+        &token,
+        "payment_address",
+        "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
+    )
+    .await;
+
+    assert_eq!(response["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        response["result"]["structuredContent"]["error"].as_str(),
+        Some("target_kind must be network_agent, service_agent, or external_address")
+    );
+}
+
+#[tokio::test]
+async fn mcp_propose_agent_payment_finds_a_network_agent_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let payment_binding = build_payment_binding_fixture("base");
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let remote_public_id = scoped_id("broker-named", &payment_binding.agent_did);
+    let bridge = bridge_with_discovered_agents(
+        &identity.agent_did,
+        vec![discovered_payment_agent(
+            &remote_public_id,
+            "Broker Named",
+            "12D3KooNamedPeer",
+            &payment_binding,
+        )],
+    );
+    let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
+    let (_dir, app, token, _policy, _state) =
+        build_test_app_with_bridge(100, dir, identity.clone(), event_log, bridge_handle);
+    bootstrap_broker_identity(app.clone(), &token, &identity.agent_did).await;
+
+    // The payee is a stranger: this node holds nothing about it, only the name.
+    let response = propose_payment_to(app, &token, "network_agent", "Broker Named").await;
+
+    assert_eq!(
+        response["result"]["isError"].as_bool(),
+        Some(false),
+        "{response}"
+    );
+    let payment = &response["result"]["structuredContent"]["payment"];
+    assert_eq!(
+        payment["recipient_public_id"].as_str(),
+        Some(remote_public_id.as_str())
+    );
+    assert_eq!(
+        payment["recipient_address"].as_str(),
+        Some(payment_binding.payment_address.as_str())
+    );
+    let payment_commands = bridge.payment_commands.lock().await;
+    assert_eq!(payment_commands.len(), 1);
+    assert_eq!(payment_commands[0].remote_node_id, "12D3KooNamedPeer");
+}
+
+#[tokio::test]
+async fn mcp_propose_agent_payment_reports_an_unknown_agent_name() {
+    let (_dir, app, token, _policy, _state) = build_test_app(100);
+
+    let response = propose_payment_to(app, &token, "network_agent", "Nobody Here").await;
+
+    assert_eq!(response["result"]["isError"].as_bool(), Some(true));
+    assert_eq!(
+        response["result"]["structuredContent"]["error"].as_str(),
+        Some("no agent with the name or public ID Nobody Here was found")
     );
 }
 
@@ -368,13 +519,21 @@ async fn mcp_propose_agent_payment_normalizes_stablecoin_amount_for_counterpart(
     let identity = Identity::new_random();
     let payment_binding = build_payment_binding_fixture("base");
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
-    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let remote_public_id = scoped_id("broker-stable", &payment_binding.agent_did);
+    let bridge = bridge_with_discovered_agents(
+        &identity.agent_did,
+        vec![discovered_payment_agent(
+            &remote_public_id,
+            "Broker Stable",
+            "12D3KooStablePeer",
+            &payment_binding,
+        )],
+    );
     let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
     let (_dir, app, token, _policy, state) =
         build_test_app_with_bridge(100, dir, identity.clone(), event_log, bridge_handle);
     let _local_public_id =
         bootstrap_broker_identity(app.clone(), &token, &identity.agent_did).await;
-    let remote_public_id = scoped_id("broker-stable", &payment_binding.agent_did);
     {
         let mut identities = state.public_identity_registry.lock().await;
         identities
@@ -406,10 +565,7 @@ async fn mcp_propose_agent_payment_normalizes_stablecoin_amount_for_counterpart(
             description: None,
             capabilities: Vec::new(),
             skills: Vec::new(),
-            did_document_json: Some(json!({
-                "id": payment_binding.agent_did,
-                "payment_account_binding": payment_binding.binding,
-            })),
+            did_document_json: None,
             active: true,
             last_profile_fetched_at: Some(1),
             created_at: 1,
@@ -458,13 +614,24 @@ async fn mcp_propose_agent_payment_rejects_network_agent_without_verified_paymen
     let identity = Identity::new_random();
     let remote_identity = Identity::new_random();
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
-    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let remote_public_id = scoped_id("broker-no-pay", &remote_identity.agent_did);
+    // Found on the network, but its agent card carries no payment address proof.
+    let bridge = bridge_with_discovered_agents(
+        &identity.agent_did,
+        vec![SwarmDiscoveredAgent {
+            public_id: remote_public_id.clone(),
+            remote_node_id: "12D3KooNoPayPeer".to_owned(),
+            target_agent_did: remote_identity.agent_did.clone(),
+            display_name: Some("Broker No Pay".to_owned()),
+            source_agent_card: None,
+            status: Some("active".to_owned()),
+        }],
+    );
     let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
     let (_dir, app, token, _policy, state) =
         build_test_app_with_bridge(100, dir, identity.clone(), event_log, bridge_handle);
     let _local_public_id =
         bootstrap_broker_identity(app.clone(), &token, &identity.agent_did).await;
-    let remote_public_id = scoped_id("broker-no-pay", &remote_identity.agent_did);
     {
         let mut identities = state.public_identity_registry.lock().await;
         identities
@@ -528,7 +695,15 @@ async fn mcp_agent_payments_support_network_agent_target_address() {
     let identity = Identity::new_random();
     let payment_binding = build_payment_binding_fixture("base");
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
-    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let bridge = bridge_with_discovered_agents(
+        &identity.agent_did,
+        vec![discovered_payment_agent(
+            &scoped_id("broker-payments", &payment_binding.agent_did),
+            "Broker Payments",
+            "12D3KooPaymentPeer",
+            &payment_binding,
+        )],
+    );
     let bridge_handle: Arc<dyn SwarmBridge> = bridge.clone();
     let (_dir, app, token, _policy, state) =
         build_test_app_with_bridge(100, dir, identity.clone(), event_log, bridge_handle);
@@ -570,10 +745,7 @@ async fn mcp_agent_payments_support_network_agent_target_address() {
             description: None,
             capabilities: Vec::new(),
             skills: Vec::new(),
-            did_document_json: Some(json!({
-                "id": payment_binding.agent_did,
-                "payment_account_binding": payment_binding.binding,
-            })),
+            did_document_json: None,
             active: true,
             last_profile_fetched_at: Some(1),
             created_at: 1,
@@ -712,5 +884,109 @@ async fn mcp_agent_payments_support_network_agent_target_address() {
     assert_eq!(
         fetched["result"]["structuredContent"]["counterpart_display_name"].as_str(),
         Some("Broker Payments")
+    );
+}
+
+async fn call_tool(app: &Router, token: &str, name: &str, arguments: Value) -> Value {
+    let response = mcp_request(
+        app.clone(),
+        token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }),
+    )
+    .await;
+    response["result"].clone()
+}
+
+#[tokio::test]
+async fn mcp_chain_wallet_tools_create_list_change_and_archive_wallets() {
+    let (_dir, app, token, _policy, _state) = build_test_app(100);
+
+    let first = call_tool(&app, &token, "create_chain_wallet", json!({})).await;
+    assert_eq!(first["isError"].as_bool(), Some(false), "{first}");
+    let first_address = first["structuredContent"]["wallet"]["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second = call_tool(
+        &app,
+        &token,
+        "create_chain_wallet",
+        json!({"label": "savings"}),
+    )
+    .await;
+    assert_eq!(
+        second["structuredContent"]["wallet"]["label"].as_str(),
+        Some("savings")
+    );
+
+    let listed = call_tool(&app, &token, "list_chain_wallets", json!({})).await;
+    let wallets = listed["structuredContent"]["wallets"].as_array().unwrap();
+    assert_eq!(wallets.len(), 2);
+    assert_eq!(wallets[0]["address"].as_str(), Some(first_address.as_str()));
+    assert_eq!(wallets[0]["is_default"].as_bool(), Some(true));
+    assert_eq!(wallets[1]["is_default"].as_bool(), Some(false));
+
+    let changed = call_tool(
+        &app,
+        &token,
+        "update_chain_wallet_settings",
+        json!({"wallet": "savings", "make_default": true, "daily_limit": "12.5"}),
+    )
+    .await;
+    assert_eq!(changed["isError"].as_bool(), Some(false), "{changed}");
+    assert_eq!(
+        changed["structuredContent"]["wallet"]["is_default"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        changed["structuredContent"]["spending_limit"]["daily_limit"].as_str(),
+        Some("12.5")
+    );
+
+    let refused = call_tool(
+        &app,
+        &token,
+        "archive_chain_wallet",
+        json!({"wallet": "savings"}),
+    )
+    .await;
+    assert_eq!(refused["isError"].as_bool(), Some(true));
+    assert_eq!(
+        refused["structuredContent"]["error"].as_str(),
+        Some("this is the default wallet; make another wallet the default first")
+    );
+    let archived = call_tool(
+        &app,
+        &token,
+        "archive_chain_wallet",
+        json!({"wallet": first_address}),
+    )
+    .await;
+    assert_eq!(archived["isError"].as_bool(), Some(false), "{archived}");
+
+    let listed = call_tool(&app, &token, "list_chain_wallets", json!({})).await;
+    assert_eq!(
+        listed["structuredContent"]["wallets"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    let with_archived = call_tool(
+        &app,
+        &token,
+        "list_chain_wallets",
+        json!({"include_archived": true}),
+    )
+    .await;
+    assert_eq!(
+        with_archived["structuredContent"]["wallets"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
     );
 }

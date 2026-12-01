@@ -914,6 +914,10 @@ pub struct AgentPaymentProposeBody {
     pub counterpart_public_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    /// A network agent found across the whole network: its agent name, or
+    /// else its public ID or agent DID.
+    #[serde(default)]
+    pub counterpart: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
     pub amount: String,
@@ -976,10 +980,35 @@ pub struct WalletBindWeb3PaymentAccountBody {
 pub struct WalletCreatePaymentAccountBody {
     #[serde(default)]
     pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WalletListQuery {
     #[serde(default)]
-    pub rail: Option<String>,
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WalletSettingsBody {
+    /// Name or address of the wallet to rename, restore or make the default.
     #[serde(default)]
-    pub network: Option<String>,
+    pub wallet: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub make_default: Option<bool>,
+    #[serde(default)]
+    pub restore: Option<bool>,
+    #[serde(default)]
+    pub daily_limit: Option<String>,
+    #[serde(default)]
+    pub clear_daily_limit: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WalletArchiveBody {
+    /// Name or address of the wallet to archive.
+    pub wallet: String,
 }
 
 #[derive(Debug, Deserialize)]

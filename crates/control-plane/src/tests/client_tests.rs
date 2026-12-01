@@ -368,64 +368,31 @@ async fn client_self_reports_ledger_watt_and_mission_bounty() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn wallet_page_can_create_agent_payment_account() {
+async fn chain_wallets_can_be_created_named_switched_archived_and_restored() {
+    const CREATE: &str = "/v1/wallet/payment-account/create";
+    const SETTINGS: &str = "/v1/wallet/settings";
+    const ARCHIVE: &str = "/v1/wallet/payment-account/archive";
+    const LIST: &str = "/v1/wallet/payment-accounts";
     let (_dir, app, token, _, _state) = build_test_app(20);
-    let created = authed_post_json(
-        app.clone(),
-        &token,
-        "/v1/wallet/payment-account/create",
-        json!({
-            "network": "base",
-            "rail": "x402",
-            "label": "agent-wallet"
-        }),
-    )
-    .await;
 
-    assert_eq!(created["ok"].as_bool(), Some(true));
+    // The first wallet gets a name and becomes the default.
+    let first = authed_post_json(app.clone(), &token, CREATE, json!({})).await;
+    assert_eq!(first["ok"].as_bool(), Some(true));
+    let first_address = first["wallet"]["address"].as_str().unwrap().to_owned();
+    assert!(first_address.starts_with("0x") && first_address.len() == 42);
+    assert_eq!(first["wallet"]["label"].as_str(), Some("agent-wallet"));
+    assert_eq!(first["wallet"]["is_default"].as_bool(), Some(true));
+    assert_eq!(first["wallet"]["custody"].as_str(), Some("local_key"));
+    assert_eq!(first["wallet"]["can_sign"].as_bool(), Some(true));
     assert!(
-        created["active_payment_account"]["address"]
-            .as_str()
-            .is_some_and(|address| address.starts_with("0x") && address.len() == 42)
-    );
-    assert_eq!(
-        created["active_payment_account"]["network"].as_str(),
-        Some("base")
-    );
-    assert_eq!(
-        created["active_payment_account"]["rail"].as_str(),
-        Some("x402")
-    );
-    assert_eq!(
-        created["active_payment_account"]["custody"].as_str(),
-        Some("local_key")
-    );
-    assert_eq!(
-        created["active_payment_account"]["receive_only"].as_bool(),
-        Some(false)
-    );
-    assert_eq!(
-        created["active_payment_account"]["can_sign"].as_bool(),
-        Some(true)
+        first["wallet"]["network"].is_null(),
+        "a wallet is not tied to one chain"
     );
 
     let self_json = authed_get_json(app.clone(), &token, "/v1/client/self").await;
     assert_eq!(
         self_json["active_payment_account"]["address"].as_str(),
-        created["active_payment_account"]["address"].as_str()
-    );
-    assert_eq!(
-        self_json["active_payment_account"]["custody"].as_str(),
-        Some("local_key")
-    );
-    assert_eq!(
-        self_json["active_payment_account"]["can_sign"].as_bool(),
-        Some(true)
-    );
-    assert!(
-        self_json["active_payment_account"]["capabilities"]
-            .as_array()
-            .is_some_and(|capabilities| capabilities.iter().any(|value| value == "send"))
+        Some(first_address.as_str())
     );
     assert!(self_json.get("wallet_identities").is_none());
     assert_eq!(
@@ -433,87 +400,102 @@ async fn wallet_page_can_create_agent_payment_account() {
         Some("ready")
     );
     assert_eq!(
-        self_json["payment_account_binding"]["proof_available"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
         self_json["payment_account_binding"]["payment_proof_algorithm"].as_str(),
         Some("secp256k1-binding")
     );
-    assert!(
-        self_json["payment_accounts"]
-            .as_array()
-            .is_some_and(|accounts| accounts.iter().any(|account| {
-                account["account_id"].as_str()
-                    == created["active_payment_account"]["account_id"].as_str()
-                    && account["network"].as_str() == Some("base")
-                    && account["can_sign"].as_bool() == Some(true)
-                    && account["capabilities"]
-                        .as_array()
-                        .is_some_and(|capabilities| {
-                            capabilities.iter().any(|value| value == "receive")
-                        })
-            }))
+
+    // A second wallet is a new address, and does not take over as the default.
+    let second = authed_post_json(app.clone(), &token, CREATE, json!({"label": "savings"})).await;
+    let second_address = second["wallet"]["address"].as_str().unwrap().to_owned();
+    assert_ne!(second_address, first_address);
+    assert_eq!(second["wallet"]["label"].as_str(), Some("savings"));
+    assert_eq!(second["wallet"]["is_default"].as_bool(), Some(false));
+    assert_eq!(
+        authed_post(app.clone(), &token, CREATE, json!({"label": "savings"})).await,
+        StatusCode::CONFLICT,
+        "two wallets cannot share a name"
     );
 
-    let duplicate = authed_post_json(
+    let listed = authed_get_json(app.clone(), &token, LIST).await;
+    let wallets = listed["wallets"].as_array().unwrap();
+    assert_eq!(wallets.len(), 2);
+    let chains = listed["supported_chains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chain| chain["network"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(chains, ["base", "polygon", "arbitrum", "base-sepolia"]);
+    assert_eq!(
+        wallets[0]["balances"].as_array().map(Vec::len),
+        Some(chains.len()),
+        "balances are reported per supported chain"
+    );
+    assert!(listed["spending_limit"]["daily_limit"].is_null());
+
+    // Rename the second wallet and make it the default, by its name.
+    let switched = authed_post_json(
         app.clone(),
         &token,
-        "/v1/wallet/payment-account/create",
-        json!({
-            "network": "base",
-            "rail": "x402",
-            "label": "agent-wallet"
-        }),
+        SETTINGS,
+        json!({"wallet": "savings", "label": "ops", "make_default": true}),
     )
     .await;
-    assert_eq!(duplicate["ok"].as_bool(), Some(true));
-    assert_eq!(duplicate["already_exists"].as_bool(), Some(true));
+    assert_eq!(switched["wallet"]["label"].as_str(), Some("ops"));
+    assert_eq!(switched["wallet"]["is_default"].as_bool(), Some(true));
+    let self_json = authed_get_json(app.clone(), &token, "/v1/client/self").await;
     assert_eq!(
-        duplicate["active_payment_account"]["account_id"].as_str(),
-        created["active_payment_account"]["account_id"].as_str()
-    );
-    assert_eq!(
-        duplicate["active_payment_account"]["address"].as_str(),
-        created["active_payment_account"]["address"].as_str()
+        self_json["active_payment_account"]["address"].as_str(),
+        Some(second_address.as_str())
     );
 
-    let testnet = authed_post_json(
+    // The default wallet cannot be archived; another wallet can.
+    assert_eq!(
+        authed_post(app.clone(), &token, ARCHIVE, json!({"wallet": "ops"})).await,
+        StatusCode::CONFLICT
+    );
+    let archived = authed_post_json(
         app.clone(),
         &token,
-        "/v1/wallet/payment-account/create",
-        json!({
-            "network": "base-sepolia",
-            "rail": "x402",
-            "label": "agent-wallet"
-        }),
+        ARCHIVE,
+        json!({"wallet": first_address}),
     )
     .await;
-    assert_eq!(testnet["ok"].as_bool(), Some(true));
-    assert_eq!(testnet["already_exists"].as_bool(), Some(false));
-    assert_eq!(
-        testnet["active_payment_account"]["network"].as_str(),
-        Some("base-sepolia")
-    );
-    assert_ne!(
-        testnet["active_payment_account"]["account_id"].as_str(),
-        created["active_payment_account"]["account_id"].as_str()
-    );
-    assert_ne!(
-        testnet["active_payment_account"]["address"].as_str(),
-        created["active_payment_account"]["address"].as_str()
-    );
+    assert_eq!(archived["ok"].as_bool(), Some(true));
+    assert_eq!(archived["wallet"]["status"].as_str(), Some("archived"));
 
-    let self_json = authed_get_json(app, &token, "/v1/client/self").await;
-    let accounts = self_json["payment_accounts"].as_array().unwrap();
-    assert!(accounts.iter().any(|account| {
-        account["account_id"].as_str() == created["active_payment_account"]["account_id"].as_str()
-            && account["network"].as_str() == Some("base")
-    }));
-    assert!(accounts.iter().any(|account| {
-        account["account_id"].as_str() == testnet["active_payment_account"]["account_id"].as_str()
-            && account["network"].as_str() == Some("base-sepolia")
-    }));
+    let listed = authed_get_json(app.clone(), &token, LIST).await;
+    assert_eq!(listed["wallets"].as_array().map(Vec::len), Some(1));
+    let with_archived = authed_get_json(
+        app.clone(),
+        &token,
+        &format!("{LIST}?include_archived=true"),
+    )
+    .await;
+    assert_eq!(with_archived["wallets"].as_array().map(Vec::len), Some(2));
+
+    // An archived wallet is out of use until it is restored.
+    assert_eq!(
+        authed_post(
+            app.clone(),
+            &token,
+            SETTINGS,
+            json!({"wallet": first_address, "make_default": true}),
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    let restored = authed_post_json(
+        app.clone(),
+        &token,
+        SETTINGS,
+        json!({"wallet": first_address, "restore": true, "make_default": true}),
+    )
+    .await;
+    assert_eq!(restored["wallet"]["status"].as_str(), Some("active"));
+    assert_eq!(restored["wallet"]["is_default"].as_bool(), Some(true));
+    let listed = authed_get_json(app, &token, LIST).await;
+    assert_eq!(listed["wallets"].as_array().map(Vec::len), Some(2));
 }
 
 #[tokio::test]

@@ -1173,11 +1173,7 @@ async fn servicenet_template_and_publish_routes_support_console_flow() {
         app.clone(),
         &token,
         "/v1/wallet/payment-account/create",
-        json!({
-            "network": "base",
-            "rail": "x402",
-            "label": "servicenet-receiver"
-        }),
+        json!({"label": "servicenet-receiver"}),
     )
     .await;
 
@@ -1272,9 +1268,7 @@ async fn servicenet_template_and_publish_routes_support_console_flow() {
         publish_json["submission"]["attestations"]["provider_attester_did"].as_str(),
         Some(state.servicenet_provider.did.as_str())
     );
-    let payment_address = created_payment["active_payment_account"]["address"]
-        .as_str()
-        .unwrap();
+    let payment_address = created_payment["wallet"]["address"].as_str().unwrap();
     let submitted_card = &publish_json["submission"]["agent_card"];
     let published_endpoint = publish_json["submission"]["deployment"]["endpoint"]["url"]
         .as_str()

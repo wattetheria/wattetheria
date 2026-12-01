@@ -1144,6 +1144,9 @@ async fn sync_payment_event_to_ledger(
             "payment_account_binding is required for sender-signed payment state",
         ));
     }
+    if matches!(kind, PaymentMessageKind::Settled) && payment.recipient_did == state.agent_did {
+        verify_inbound_chain_settlement(state, &payment).await?;
+    }
     let message = PaymentAgentMessage {
         kind,
         payment,
@@ -1158,6 +1161,48 @@ async fn sync_payment_event_to_ledger(
         .save_domain(local_db::domain::PAYMENT_LEDGER, &*ledger)
         .map_err(|error| payment_event_bad_request(error.to_string()))?;
     Ok(())
+}
+
+/// A payer's word that a chain payment to this agent is settled is taken only
+/// once the transfer is seen on chain, paid to one of this agent's own wallets.
+/// What this node already recorded about the payment is what the transfer must
+/// match, so the notice cannot change the amount or the address.
+async fn verify_inbound_chain_settlement(
+    state: &ControlPlaneState,
+    incoming: &PaymentTransaction,
+) -> Result<(), Response> {
+    let recorded = state
+        .payment_ledger
+        .lock()
+        .await
+        .get(&incoming.payment_id)
+        .cloned();
+    let mut expected = recorded.unwrap_or_else(|| incoming.clone());
+    if !super::payment_chain::is_x402_chain_payment(&expected) {
+        return Ok(());
+    }
+    if expected.sender_address.is_none() {
+        expected.sender_address.clone_from(&incoming.sender_address);
+    }
+    let Some(receipt) = incoming.settlement_receipt.as_ref() else {
+        return Err(payment_event_bad_request(
+            "settled chain payment carries no settlement receipt",
+        ));
+    };
+    let pays_own_wallet = expected
+        .recipient_address
+        .as_deref()
+        .is_some_and(|address| super::payment_wallets::owns_wallet_address(state, address));
+    if !pays_own_wallet {
+        return Err(payment_event_bad_request(
+            "settled chain payment is not paid to one of this agent's wallets",
+        ));
+    }
+    super::payment_chain::verify_x402_erc20_settlement_receipt(&expected, receipt)
+        .await
+        .map_err(|error| {
+            payment_event_bad_request(format!("settlement not confirmed on chain: {error}"))
+        })
 }
 
 /// Lifecycle notices about a mission (claim approved, given up, completed, settled) only wake

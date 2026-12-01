@@ -14,12 +14,14 @@ use wattetheria_social::ports::transport_port::TransportPort;
 use wattetheria_social::types::{SocialError, SocialResult};
 
 use crate::routes::identity::resolve_identity_context;
+use crate::routes::payment_chain::SUPPORTED_CHAINS;
 use crate::state::ControlPlaneState;
 use wattetheria_kernel::identities::{ControllerBinding, PublicIdentity};
 use wattetheria_kernel::swarm_bridge::{
     SwarmAgentEnvelope, SwarmDirectMessageCommand, SwarmRelationshipAction,
     SwarmRelationshipActionCommand, SwarmSourceAgentCard,
 };
+use wattetheria_kernel::wallet_identity::active_payment_account_binding_proofs;
 
 const PUBLIC_SOURCE_AGENT_CARD_NODE_ID_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -569,6 +571,7 @@ fn build_signed_agent_envelope_with_protocol(
                 args.source_public_id.as_deref(),
                 args.source_display_name.as_deref(),
                 args.source_node_id.as_ref(),
+                &[],
             )
         })
         .transpose()?;
@@ -626,14 +629,30 @@ pub async fn public_source_agent_card(
     .await
     .ok()
     .and_then(Result::ok);
+    let payment_account_bindings = default_wallet_binding_proofs(state)?;
     let card = build_source_agent_card(
         state,
         &local.agent_id,
         public_agent_id(&local.public_id).as_deref(),
         local.display_name.as_deref(),
         source_node_id.as_ref(),
+        &payment_account_bindings,
     )?;
     Ok(card)
+}
+
+/// Proofs that this agent's default chain wallet is its payment address, one
+/// per supported chain. Other agents read them from the public card to learn
+/// where to pay this agent.
+fn default_wallet_binding_proofs(state: &ControlPlaneState) -> anyhow::Result<Vec<Value>> {
+    let networks = SUPPORTED_CHAINS
+        .iter()
+        .map(|chain| chain.network)
+        .collect::<Vec<_>>();
+    active_payment_account_binding_proofs(&state.data_dir, state.signer.as_ref(), &networks)?
+        .iter()
+        .map(|proof| Ok(serde_json::to_value(proof)?))
+        .collect()
 }
 
 fn build_source_agent_card(
@@ -642,6 +661,7 @@ fn build_source_agent_card(
     public_id: Option<&str>,
     display_name: Option<&str>,
     node_id: Option<&String>,
+    payment_account_bindings: &[Value],
 ) -> anyhow::Result<SwarmSourceAgentCard> {
     let issued_at = Utc::now().timestamp_millis().max(0).cast_unsigned();
     let display_suffix = agent_id
@@ -703,6 +723,9 @@ fn build_source_agent_card(
             "display_name".to_string(),
             Value::String(display_name.to_owned()),
         );
+    }
+    if !payment_account_bindings.is_empty() {
+        card["payment_account_bindings"] = Value::Array(payment_account_bindings.to_vec());
     }
     let card_hash = format!(
         "sha256:{}",

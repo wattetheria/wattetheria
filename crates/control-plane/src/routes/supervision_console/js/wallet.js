@@ -7,44 +7,9 @@
       `).join("");
     }
 
-    function chainNetwork(chainId) {
-      return chainLabels[String(chainId || "").toLowerCase()] || "";
-    }
-
-    function networkChainId(network) {
-      const targetNetwork = String(network || "").toLowerCase();
-      return Object.entries(chainLabels).find(([, label]) => label === targetNetwork)?.[0] || "";
-    }
-
-    function renderWalletNetworkOptions(activeNetwork) {
-      const selectedNetwork = String(activeNetwork || "base").toLowerCase();
-      const knownNetworks = new Set(walletNetworkOptions.map((option) => option.value));
-      const options = knownNetworks.has(selectedNetwork)
-        ? walletNetworkOptions
-        : [{ value: selectedNetwork, label: selectedNetwork }, ...walletNetworkOptions];
-      return options.map((option) => {
-        const selected = option.value === selectedNetwork ? " selected" : "";
-        return `<option value="${escapeHtml(option.value)}"${selected}>${escapeHtml(option.label)}</option>`;
-      }).join("");
-    }
-
-    function walletPaymentAccounts(operator = currentWalletOperator) {
-      const accounts = safeArray(operator?.payment_accounts);
-      const active = operator?.active_payment_account;
-      if (!active?.account_id || accounts.some((account) => account.account_id === active.account_id)) {
-        return accounts;
-      }
-      return [active, ...accounts];
-    }
-
-    function walletPaymentAccountFor(network, rail, operator = currentWalletOperator) {
-      const targetNetwork = String(network || "").toLowerCase();
-      const targetRail = String(rail || "x402").toLowerCase();
-      return walletPaymentAccounts(operator).find((account) => (
-        String(account?.network || "").toLowerCase() === targetNetwork
-        && String(account?.rail || "x402").toLowerCase() === targetRail
-        && account?.can_sign
-      )) || null;
+    function defaultChainWallet() {
+      const wallets = safeArray(chainWalletData?.wallets);
+      return wallets.find((wallet) => wallet.is_default) || null;
     }
 
     function walletTagList(values, emptyLabel = "-") {
@@ -67,45 +32,68 @@
       `;
     }
 
-    function renderWalletPaymentAccounts(operator) {
-      const accounts = walletPaymentAccounts(operator);
-      if (!accounts.length) {
-        return `<div class="empty">No payment accounts recorded.</div>`;
+    function chainBalanceText(chain) {
+      if (chain.error) return `${chain.network}: unavailable`;
+      const parts = safeArray(chain.tokens).map((token) => `${token.balance}\u00a0${token.symbol}`);
+      if (chain.native) parts.push(`${chain.native.balance}\u00a0${chain.native.symbol}`);
+      return `${chain.network}: ${parts.join(" · ")}`;
+    }
+
+    function renderChainWallets() {
+      if (!chainWalletData) {
+        return `<div class="empty">${chainWalletLoading ? "Loading chain wallets..." : "Chain wallets not loaded."}</div>`;
       }
-      const activeAccountId = operator.active_payment_account?.account_id || "";
+      const wallets = safeArray(chainWalletData.wallets);
+      if (!wallets.length) {
+        return `<div class="empty">No chain wallet yet.</div>`;
+      }
       return `
         <div class="table-wrap wallet-account-table">
           <table>
             <thead>
               <tr>
-                <th>Account</th>
+                <th>Name</th>
                 <th>Address</th>
-                <th>Rail</th>
-                <th>Network</th>
-                <th>Custody</th>
+                <th>Balances</th>
                 <th>Authority</th>
-                <th>Capabilities</th>
               </tr>
             </thead>
             <tbody>
-              ${accounts.map((account) => `
+              ${wallets.map((wallet) => `
                 <tr>
                   <td>
-                    <strong>${escapeHtml(compactId(account.account_id, 18))}</strong>
-                    ${account.account_id === activeAccountId ? pill("active", "ready") : ""}
+                    <strong>${escapeHtml(valueOrDash(wallet.label))}</strong>
+                    ${wallet.is_default ? pill("default", "ready") : ""}
                   </td>
-                  <td class="wallet-address-cell">${escapeHtml(valueOrDash(account.address || "none"))}</td>
-                  <td>${escapeHtml(valueOrDash(account.rail))}</td>
-                  <td>${escapeHtml(valueOrDash(account.network))}</td>
-                  <td>${escapeHtml(valueOrDash(account.custody))}</td>
-                  <td>${escapeHtml(account.can_sign ? "can sign" : account.receive_only ? "receive only" : "no signing")}</td>
-                  <td>${walletTagList(account.capabilities, "none")}</td>
+                  <td class="wallet-address-cell">${escapeHtml(valueOrDash(wallet.address))}</td>
+                  <td>${safeArray(wallet.balances).map((chain) => `<div>${escapeHtml(chainBalanceText(chain))}</div>`).join("") || "-"}</td>
+                  <td>${escapeHtml(wallet.can_sign ? "can sign" : wallet.receive_only ? "receive only" : "no signing")}</td>
                 </tr>
               `).join("")}
             </tbody>
           </table>
         </div>
       `;
+    }
+
+    function renderDefaultWalletBalances() {
+      const list = qs("web3-token-balances");
+      if (!list) return;
+      const wallet = defaultChainWallet();
+      const held = safeArray(wallet?.balances).flatMap((chain) => safeArray(chain.tokens)
+        .filter((token) => token.balance_base_units !== "0")
+        .map((token) => ({ ...token, network: chain.network })));
+      if (!held.length) {
+        list.innerHTML = `<div class="empty">${escapeHtml(wallet ? "No stablecoin balance." : "No chain wallet yet.")}</div>`;
+        return;
+      }
+      list.innerHTML = held.map((token) => `
+        <div class="token-balance">
+          <span>${escapeHtml(token.symbol)}</span>
+          <strong>${escapeHtml(token.balance)}</strong>
+          <span>${escapeHtml(token.network)}</span>
+        </div>
+      `).join("");
     }
 
     function walletBindingStatus(operator, selectedPayment) {
@@ -154,109 +142,26 @@
       `;
     }
 
-    function stablecoinTokensFor(networkRef) {
-      const key = String(networkRef || "").toLowerCase();
-      if (stablecoinContracts[key]) return stablecoinContracts[key];
-      const chainId = Object.entries(chainLabels).find(([, label]) => label === key)?.[0];
-      return chainId ? stablecoinContracts[chainId] || [] : [];
-    }
-
-    function balanceOfData(address) {
-      return `0x70a08231${String(address || "").replace(/^0x/i, "").padStart(64, "0")}`;
-    }
-
-    async function rpcCall(rpcUrl, method, params) {
-      const response = await fetch(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      });
-      const payload = await response.json();
-      if (!response.ok || payload.error) {
-        throw new Error(payload.error?.message || `RPC request failed with ${response.status}`);
+    async function loadChainWallets() {
+      chainWalletLoading = true;
+      try {
+        chainWalletData = await fetchJson("/v1/wallet/payment-accounts", { auth: true });
+      } finally {
+        chainWalletLoading = false;
       }
-      return payload.result;
-    }
-
-    function formatTokenAmount(hexValue, decimals) {
-      const raw = BigInt(hexValue || "0x0");
-      const scale = 10n ** BigInt(decimals);
-      const whole = raw / scale;
-      const fraction = raw % scale;
-      const fractionText = fraction.toString().padStart(decimals, "0").slice(0, 4).replace(/0+$/, "");
-      return fractionText ? `${whole}.${fractionText}` : whole.toString();
-    }
-
-    function renderTokenBalances(networkRef, balances = {}) {
-      const tokens = stablecoinTokensFor(networkRef);
-      const list = qs("web3-token-balances");
-      if (!tokens.length) {
-        list.innerHTML = `<div class="empty">No stablecoin contracts configured for this network.</div>`;
-        return;
-      }
-      list.innerHTML = tokens.map((token) => `
-        <div class="token-balance">
-          <span>${escapeHtml(token.symbol)}</span>
-          <strong>${escapeHtml(balances[token.symbol] || "-")}</strong>
-          <span>${escapeHtml(chainNetwork(networkRef) || networkRef)}</span>
-        </div>
-      `).join("");
-    }
-
-    async function refreshStablecoinBalances() {
-      const selectedNetwork = qs("web3-wallet-network")?.value.trim() || selectedWalletNetwork || "base";
-      const selectedRail = qs("web3-wallet-rail")?.value.trim() || "x402";
-      const selectedChainId = networkChainId(selectedNetwork);
-      const rpcUrl = stablecoinRpcUrls[selectedChainId];
-      const payment = walletPaymentAccountFor(selectedNetwork, selectedRail);
-      const address = payment?.address || "";
-      if (!address) {
-        setStatus("Create an agent wallet first.", true);
-        return;
-      }
-      if (!rpcUrl) {
-        setStatus(`Balance refresh RPC is not configured for ${selectedNetwork}.`, true);
-        renderTokenBalances(selectedNetwork);
-        return;
-      }
-      const tokens = stablecoinTokensFor(selectedNetwork);
-      renderTokenBalances(selectedNetwork);
-      const balances = {};
-      await Promise.all(tokens.map(async (token) => {
-        const result = await rpcCall(
-          rpcUrl,
-          "eth_call",
-          [{
-            to: token.address,
-            data: balanceOfData(address),
-          }, "latest"],
-        );
-        balances[token.symbol] = formatTokenAmount(result, token.decimals);
-      }));
-      renderTokenBalances(selectedNetwork, balances);
+      renderWallet(currentWalletOperator || {});
     }
 
     async function createAgentWallet() {
-      const address = qs("web3-wallet-address").value.trim();
-      const chainId = connectedWeb3Wallet?.chainId || "";
-      const network = qs("web3-wallet-network").value.trim() || chainNetwork(chainId);
-      const rail = qs("web3-wallet-rail").value.trim() || "x402";
-      selectedWalletNetwork = network || "base";
+      const label = qs("chain-wallet-label").value.trim();
       const data = await fetchJson("/v1/wallet/payment-account/create", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          network,
-          rail,
-          label: "agent-wallet",
-        }),
+        body: JSON.stringify(label ? { label } : {}),
         auth: true,
       });
-      const activeAddress = data.active_payment_account?.address || address;
-      selectedWalletNetwork = data.active_payment_account?.network || selectedWalletNetwork;
-      setStatus(data.already_exists
-        ? `Agent wallet already exists ${compactId(activeAddress, 28)}.`
-        : `Created agent wallet ${compactId(activeAddress, 28)}.`);
+      setStatus(`Created chain wallet ${valueOrDash(data.wallet?.label)} ${compactId(data.wallet?.address, 28)}.`);
+      await loadChainWallets();
       await refreshConsole();
     }
 
@@ -265,30 +170,26 @@
         createAgentWallet().catch((error) => setStatus(error.message, true));
       });
       qs("refresh-web3-balances")?.addEventListener("click", () => {
-        refreshStablecoinBalances().catch((error) => setStatus(error.message, true));
-      });
-      qs("web3-wallet-network")?.addEventListener("change", (event) => {
-        selectedWalletNetwork = event.target.value || "base";
-        renderWallet(currentWalletOperator || {});
+        loadChainWallets().catch((error) => setStatus(error.message, true));
       });
     }
 
     function renderWallet(operator) {
       currentWalletOperator = operator;
-      const chainId = connectedWeb3Wallet?.chainId || "";
-      const activeNetwork = selectedWalletNetwork || chainNetwork(chainId) || "base";
-      const fallbackRail = operator.active_payment_account?.rail || "x402";
-      const selectedPayment = walletPaymentAccountFor(activeNetwork, fallbackRail, operator);
-      const activeAddress = selectedPayment?.address || "";
-      const hasSigningAccount = Boolean(selectedPayment?.can_sign);
+      if (!chainWalletData && !chainWalletLoading && tokenEl.value.trim()) {
+        loadChainWallets().catch((error) => setStatus(error.message, true));
+      }
+      const selectedPayment = operator.active_payment_account || null;
       const agentDid = operator.agent_did || operator.wallet_bound_agent_did;
-      const railValue = selectedPayment?.rail || fallbackRail;
       const publicAlias = operator.id ? `@${operator.id}` : "";
       const headerHandle = publicAlias || valueOrDash(agentDid);
+      const walletCount = safeArray(chainWalletData?.wallets).length;
+      const limit = chainWalletData?.spending_limit || {};
+      const chainNames = safeArray(chainWalletData?.supported_chains).map((chain) => chain.network);
       qs("wallet-list").innerHTML = `
         <div class="wallet-cred-head">
           <div class="wallet-cred-top">
-            <span class="wallet-cred-eyebrow">WATT wallet · ${escapeHtml(activeNetwork)}</span>
+            <span class="wallet-cred-eyebrow">WATT wallet</span>
             <button id="refresh-web3-balances" type="button" class="wallet-cred-btn">Refresh balances</button>
           </div>
           <div class="wallet-cred-balances">
@@ -306,7 +207,7 @@
           <div class="wallet-cred-trust">
             ${walletTrustItem(true, "Local ledger", `${valueOrDash(operator.watt_balance)} WATT`)}
             ${walletTrustItem(Boolean(agentDid), "DID backed", agentDid ? "runtime identity" : "no runtime identity")}
-            ${walletTrustItem(Boolean(selectedPayment), "Payment bound", selectedPayment ? `${activeNetwork} · ${railValue}` : "unbound")}
+            ${walletTrustItem(Boolean(selectedPayment), "Payment bound", selectedPayment ? compactId(selectedPayment.address, 14) : "unbound")}
           </div>
         </div>
         <section class="wallet-section">
@@ -321,46 +222,29 @@
             ["Controller", operator.controller_id],
           ])}
         </section>
-        <section class="wallet-section web3">
+        <section class="wallet-section accounts">
           <div class="wallet-section-head">
-            <div class="wallet-section-title">Agent Payment Account</div>
-            ${pill(selectedPayment ? "bound" : "unbound", selectedPayment ? "ready" : "pending")}
+            <div class="wallet-section-title">Chain Wallets</div>
+            ${pill(`${walletCount} wallets`, walletCount ? "ready" : "pending")}
           </div>
+          ${renderChainWallets()}
           ${walletSummaryRows([
-            ["Payment Account", selectedPayment ? selectedPayment.account_id : "none"],
-            ["Address", activeAddress || "none"],
-            ["Rail", selectedPayment?.rail || fallbackRail],
-            ["Network", activeNetwork || "none"],
-            ["Custody", selectedPayment?.custody || "none"],
-            ["Can Sign", selectedPayment?.can_sign ? "yes" : "no"],
+            ["Daily Spending Limit", limit.daily_limit ? `${limit.daily_limit} ${limit.unit}` : "none"],
+            [`Paid In The Last ${valueOrDash(limit.window_hours)} Hours`, limit.spent ? `${limit.spent} ${limit.unit}` : ""],
           ])}
+          <div class="wallet-subsection">
+            <div class="wallet-subsection-title">Supported Chains</div>
+            ${walletTagList(chainNames, "none")}
+          </div>
           <div class="wallet-fields">
             <label>
-              Address
-              <input id="web3-wallet-address" value="${escapeHtml(activeAddress)}" readonly>
-            </label>
-            <label>
-              Network
-              <select id="web3-wallet-network">
-                ${renderWalletNetworkOptions(activeNetwork)}
-              </select>
-            </label>
-            <label>
-              Rail
-              <input id="web3-wallet-rail" value="${escapeHtml(selectedPayment?.rail || fallbackRail)}">
+              New wallet name
+              <input id="chain-wallet-label" placeholder="agent-wallet">
             </label>
           </div>
           <div class="wallet-actions">
-            <button id="create-agent-wallet" type="button" ${hasSigningAccount ? "disabled" : ""}>Create Agent Wallet</button>
+            <button id="create-agent-wallet" type="button">Create Chain Wallet</button>
           </div>
-          <div id="web3-wallet-status" class="subtle">${escapeHtml(activeAddress ? compactId(activeAddress, 28) : "No agent payment account created.")}</div>
-        </section>
-        <section class="wallet-section accounts">
-          <div class="wallet-section-head">
-            <div class="wallet-section-title">Payment Accounts</div>
-            ${pill(`${walletPaymentAccounts(operator).length} accounts`, walletPaymentAccounts(operator).length ? "ready" : "pending")}
-          </div>
-          ${renderWalletPaymentAccounts(operator)}
         </section>
         ${renderWalletBinding(operator, selectedPayment)}
         <section class="wallet-section web2">
@@ -374,6 +258,6 @@
           ])}
         </section>
       `;
-      renderTokenBalances(activeNetwork);
+      renderDefaultWalletBalances();
       bindWalletControls();
     }

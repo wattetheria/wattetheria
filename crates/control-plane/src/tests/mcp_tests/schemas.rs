@@ -303,11 +303,8 @@ async fn mcp_tools_list_surfaces_precise_input_schemas_for_agent_tools() {
         Some("service_agent")
     );
     assert_eq!(
-        propose_payment["inputSchema"]["properties"]["target_kind"]["enum"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        propose_payment["inputSchema"]["properties"]["target_kind"]["enum"],
+        json!(["network_agent", "service_agent", "external_address"])
     );
     assert_eq!(
         propose_payment["inputSchema"]["properties"]["layer"]["enum"][1].as_str(),

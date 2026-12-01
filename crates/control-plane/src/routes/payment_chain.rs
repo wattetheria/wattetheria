@@ -1,29 +1,155 @@
 use anyhow::{Context, Result, bail};
+use futures_util::future::join_all;
 use k256::ecdsa::SigningKey;
 use reqwest::Client;
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use std::path::Path;
-use watt_wallet::{KeyStore, PaymentAccountKind};
+use std::time::Duration;
+use watt_wallet::{KeyStore, PaymentAccountKind, PaymentAccountStatus};
 use wattetheria_kernel::payments::{
     PaymentTransaction, SettlementLayer, validate_x402_settlement_receipt,
 };
 use wattetheria_kernel::wallet_identity::open_local_wallet;
 
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
-const BASE_RPC_URL: &str = "https://mainnet.base.org";
-const BASE_SEPOLIA_RPC_URL: &str = "https://sepolia.base.org";
-const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const BASE_USDT: &str = "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2";
+const ERC20_BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 const BASE_SEPOLIA_USDC: &str = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
 const ERC20_TRANSFER_TOPIC: &str =
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const RECEIPT_WAIT_ATTEMPTS: u32 = 20;
+const RECEIPT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
+const RPC_URL_ENV_PREFIX: &str = "WATTETHERIA_EVM_RPC_URL_";
+/// Tests never reach a public RPC: every chain resolves to this dead local
+/// address unless the running test sets its own mock with `set_test_rpc_url`.
 #[cfg(test)]
-static TEST_BASE_SEPOLIA_RPC_URL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const TEST_UNSET_RPC_URL: &str = "http://127.0.0.1:9";
+#[cfg(test)]
+thread_local! {
+    static TEST_RPC_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Serializes every chain submission of this node: two transfers signed at the
+/// same time would otherwise pick the same account nonce.
+static CHAIN_SUBMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) struct ChainToken {
+    pub(crate) symbol: &'static str,
+    pub(crate) address: &'static str,
+    pub(crate) decimals: u32,
+}
+
+pub(crate) struct SupportedChain {
+    pub(crate) network: &'static str,
+    pub(crate) chain_id: u64,
+    pub(crate) caip2: &'static str,
+    pub(crate) native_symbol: &'static str,
+    aliases: &'static [&'static str],
+    #[cfg_attr(test, allow(dead_code, reason = "tests never reach a public RPC"))]
+    default_rpc_url: &'static str,
+    pub(crate) tokens: &'static [ChainToken],
+}
+
+/// The chains and tokens a node wallet can hold and pay with. A wallet address
+/// is the same on every chain listed here.
+pub(crate) const SUPPORTED_CHAINS: &[SupportedChain] = &[
+    SupportedChain {
+        network: "base",
+        chain_id: 8453,
+        caip2: "eip155:8453",
+        native_symbol: "ETH",
+        aliases: &["base-mainnet"],
+        default_rpc_url: "https://mainnet.base.org",
+        tokens: &[
+            ChainToken {
+                symbol: "USDC",
+                address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                decimals: 6,
+            },
+            // Bridged Tether USD, not issued natively on Base.
+            ChainToken {
+                symbol: "USDT",
+                address: "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2",
+                decimals: 6,
+            },
+        ],
+    },
+    SupportedChain {
+        network: "polygon",
+        chain_id: 137,
+        caip2: "eip155:137",
+        native_symbol: "POL",
+        aliases: &["polygon-mainnet"],
+        default_rpc_url: "https://polygon-bor-rpc.publicnode.com",
+        tokens: &[
+            ChainToken {
+                symbol: "USDC",
+                address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+                decimals: 6,
+            },
+            ChainToken {
+                symbol: "USDT",
+                address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+                decimals: 6,
+            },
+        ],
+    },
+    SupportedChain {
+        network: "arbitrum",
+        chain_id: 42161,
+        caip2: "eip155:42161",
+        native_symbol: "ETH",
+        aliases: &["arbitrum-one"],
+        default_rpc_url: "https://arb1.arbitrum.io/rpc",
+        tokens: &[
+            ChainToken {
+                symbol: "USDC",
+                address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+                decimals: 6,
+            },
+            ChainToken {
+                symbol: "USDT",
+                address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+                decimals: 6,
+            },
+        ],
+    },
+    SupportedChain {
+        network: "base-sepolia",
+        chain_id: 84532,
+        caip2: "eip155:84532",
+        native_symbol: "ETH",
+        aliases: &[],
+        default_rpc_url: "https://sepolia.base.org",
+        tokens: &[ChainToken {
+            symbol: "USDC",
+            address: BASE_SEPOLIA_USDC,
+            decimals: 6,
+        }],
+    },
+];
+
+/// Finds a supported chain by its name, an alias, CAIP-2 id or chain id
+/// (decimal or `0x` hex).
+pub(crate) fn supported_chain(network: &str) -> Option<&'static SupportedChain> {
+    let normalized = network.trim().to_ascii_lowercase().replace('_', "-");
+    let chain_id = normalized.strip_prefix("0x").map_or_else(
+        || normalized.parse().ok(),
+        |hex| u64::from_str_radix(hex, 16).ok(),
+    );
+    SUPPORTED_CHAINS.iter().find(|chain| {
+        normalized == chain.network
+            || normalized == chain.caip2
+            || chain.aliases.contains(&normalized.as_str())
+            || chain_id == Some(chain.chain_id)
+    })
+}
 
 struct ChainConfig {
     chain_id: u64,
     network: &'static str,
+    native_symbol: &'static str,
     rpc_url: String,
     asset: String,
 }
@@ -32,9 +158,11 @@ struct Erc20TransferRequest<'a> {
     rpc_url: &'a str,
     chain_id: u64,
     network: &'a str,
+    native_symbol: &'a str,
     secret: [u8; 32],
     from: &'a str,
     token: &'a str,
+    currency: &'a str,
     to: &'a str,
     amount: u128,
 }
@@ -48,31 +176,42 @@ struct EvmReceiptExpectations<'a> {
 }
 
 #[cfg(test)]
-pub(crate) struct TestBaseSepoliaRpcUrlGuard {
+pub(crate) struct TestRpcUrlGuard {
     previous: Option<String>,
 }
 
 #[cfg(test)]
-impl Drop for TestBaseSepoliaRpcUrlGuard {
+impl Drop for TestRpcUrlGuard {
     fn drop(&mut self) {
-        let mut override_url = TEST_BASE_SEPOLIA_RPC_URL.lock().expect("test rpc url lock");
-        *override_url = self.previous.take();
+        TEST_RPC_URL.with(|url| *url.borrow_mut() = self.previous.take());
     }
 }
 
+/// Points every chain at a mock RPC for the test running on this thread.
 #[cfg(test)]
-pub(crate) fn set_test_base_sepolia_rpc_url(value: String) -> TestBaseSepoliaRpcUrlGuard {
-    let mut override_url = TEST_BASE_SEPOLIA_RPC_URL.lock().expect("test rpc url lock");
-    let previous = override_url.replace(value);
-    TestBaseSepoliaRpcUrlGuard { previous }
+pub(crate) fn set_test_rpc_url(value: String) -> TestRpcUrlGuard {
+    let previous = TEST_RPC_URL.with(|url| url.borrow_mut().replace(value));
+    TestRpcUrlGuard { previous }
 }
 
-pub(crate) async fn submit_x402_erc20_payment(
+pub(crate) fn is_x402_chain_payment(payment: &PaymentTransaction) -> bool {
+    payment.rail.eq_ignore_ascii_case("x402") && matches!(payment.layer, SettlementLayer::Web3)
+}
+
+pub(crate) async fn lock_chain_submissions() -> tokio::sync::MutexGuard<'static, ()> {
+    CHAIN_SUBMIT_LOCK.lock().await
+}
+
+/// Signs the ERC20 transfer of an authorized x402 payment without sending it.
+///
+/// The returned receipt carries the transaction hash and the signed raw
+/// transaction, so the caller can store it before the transfer is broadcast.
+/// Sending the same raw transaction again can never pay twice.
+pub(crate) async fn prepare_x402_erc20_payment(
     data_dir: &Path,
     payment: &PaymentTransaction,
 ) -> Result<Option<Value>> {
-    if !payment.rail.eq_ignore_ascii_case("x402") || !matches!(payment.layer, SettlementLayer::Web3)
-    {
+    if !is_x402_chain_payment(payment) {
         return Ok(None);
     }
 
@@ -88,14 +227,16 @@ pub(crate) async fn submit_x402_erc20_payment(
         bail!("payment amount must be greater than zero");
     }
 
-    let secret = export_payment_secret(data_dir, payment, sender_address)?;
-    submit_erc20_transfer(Erc20TransferRequest {
+    let secret = export_payment_secret(data_dir, sender_address)?;
+    prepare_erc20_transfer(Erc20TransferRequest {
         rpc_url: &config.rpc_url,
         chain_id: config.chain_id,
         network: config.network,
+        native_symbol: config.native_symbol,
         secret,
         from: sender_address,
         token: &config.asset,
+        currency: &payment.currency,
         to: recipient_address,
         amount,
     })
@@ -103,12 +244,84 @@ pub(crate) async fn submit_x402_erc20_payment(
     .map(Some)
 }
 
+/// Sends a prepared transfer unless the chain already knows the transaction.
+pub(crate) async fn broadcast_x402_erc20_payment(
+    payment: &PaymentTransaction,
+    receipt: &Value,
+) -> Result<()> {
+    let config = resolve_chain_config(payment)?;
+    let tx_hash = required_receipt_string(receipt, &["transaction", "tx_hash", "txHash"])?;
+    let raw_transaction = required_receipt_string(receipt, &["rawTransaction"])
+        .context("read prepared x402 raw transaction")?;
+    broadcast_raw_transaction(&config.rpc_url, tx_hash, raw_transaction).await
+}
+
+/// Waits for a broadcast transfer to be mined. `Ok(true)` means it succeeded
+/// on chain, `Ok(false)` means it is still pending, and an error means the
+/// chain rejected it.
+pub(crate) async fn confirm_x402_erc20_payment(
+    payment: &PaymentTransaction,
+    receipt: &Value,
+) -> Result<bool> {
+    let config = resolve_chain_config(payment)?;
+    let tx_hash = required_receipt_string(receipt, &["transaction", "tx_hash", "txHash"])?;
+    wait_for_transaction(&config.rpc_url, tx_hash, RECEIPT_WAIT_ATTEMPTS).await
+}
+
+async fn broadcast_raw_transaction(
+    rpc_url: &str,
+    tx_hash: &str,
+    raw_transaction: &str,
+) -> Result<()> {
+    let client = rpc_client()?;
+    let known = rpc_value(
+        &client,
+        rpc_url,
+        "eth_getTransactionByHash",
+        json!([tx_hash]),
+    )
+    .await?;
+    if known.is_null() {
+        rpc_string(
+            &client,
+            rpc_url,
+            "eth_sendRawTransaction",
+            json!([raw_transaction]),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_transaction(rpc_url: &str, tx_hash: &str, attempts: u32) -> Result<bool> {
+    let client = rpc_client()?;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(RECEIPT_WAIT_INTERVAL).await;
+        }
+        let chain_receipt = rpc_value(
+            &client,
+            rpc_url,
+            "eth_getTransactionReceipt",
+            json!([tx_hash]),
+        )
+        .await?;
+        if chain_receipt.is_null() {
+            continue;
+        }
+        if chain_receipt.get("status").and_then(Value::as_str) != Some("0x1") {
+            bail!("x402 transaction {tx_hash} was mined but did not succeed on chain");
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) async fn verify_x402_erc20_settlement_receipt(
     payment: &PaymentTransaction,
     receipt: &Value,
 ) -> Result<()> {
-    if !payment.rail.eq_ignore_ascii_case("x402") || !matches!(payment.layer, SettlementLayer::Web3)
-    {
+    if !is_x402_chain_payment(payment) {
         return Ok(());
     }
 
@@ -139,49 +352,177 @@ pub(crate) async fn verify_x402_erc20_settlement_receipt(
     .await
 }
 
+/// Native and token balances of one address on every supported chain. A chain
+/// whose RPC cannot be reached reports an `error` instead of balances.
+pub(crate) async fn wallet_chain_balances(address: &str) -> Vec<Value> {
+    join_all(SUPPORTED_CHAINS.iter().map(|chain| async move {
+        match chain_balances(chain, address).await {
+            Ok(balances) => balances,
+            Err(error) => json!({
+                "network": chain.network,
+                "error": format!("{error:#}"),
+            }),
+        }
+    }))
+    .await
+}
+
+pub(crate) fn supported_chains_json() -> Value {
+    Value::Array(
+        SUPPORTED_CHAINS
+            .iter()
+            .map(|chain| {
+                json!({
+                    "network": chain.network,
+                    "chain_id": chain.chain_id,
+                    "caip2": chain.caip2,
+                    "native_symbol": chain.native_symbol,
+                    "tokens": chain.tokens.iter().map(|token| json!({
+                        "symbol": token.symbol,
+                        "address": token.address,
+                        "decimals": token.decimals,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Decimals of a payment's token when the chain table knows it.
+pub(crate) fn payment_token_decimals(payment: &PaymentTransaction) -> Option<u32> {
+    let chain = supported_chain(payment.network.as_deref()?)?;
+    let asset = metadata_asset(payment);
+    chain
+        .tokens
+        .iter()
+        .find(|token| match asset.as_deref() {
+            Some(asset) => token.address.eq_ignore_ascii_case(asset),
+            None => token.symbol.eq_ignore_ascii_case(payment.currency.trim()),
+        })
+        .map(|token| token.decimals)
+}
+
+pub(crate) fn format_units(amount: u128, decimals: u32) -> String {
+    let scale = 10_u128.pow(decimals);
+    let whole = amount / scale;
+    let fraction = amount % scale;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{fraction:0width$}", width = decimals as usize);
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+async fn chain_balances(chain: &SupportedChain, address: &str) -> Result<Value> {
+    let client = rpc_client()?;
+    let rpc_url = chain_rpc_url(chain);
+    let native = rpc_hex_u128(
+        &client,
+        &rpc_url,
+        "eth_getBalance",
+        json!([address, "latest"]),
+    )
+    .await?;
+    let mut tokens = Vec::with_capacity(chain.tokens.len());
+    for token in chain.tokens {
+        let balance = erc20_balance_of(&client, &rpc_url, token.address, address).await?;
+        tokens.push(json!({
+            "symbol": token.symbol,
+            "address": token.address,
+            "balance": format_units(balance, token.decimals),
+            "balance_base_units": balance.to_string(),
+        }));
+    }
+    Ok(json!({
+        "network": chain.network,
+        "chain_id": chain.chain_id,
+        "native": {
+            "symbol": chain.native_symbol,
+            "balance": format_units(native, 18),
+            "balance_base_units": native.to_string(),
+        },
+        "tokens": tokens,
+    }))
+}
+
+async fn erc20_balance_of(
+    client: &Client,
+    rpc_url: &str,
+    token: &str,
+    owner: &str,
+) -> Result<u128> {
+    let mut data = Vec::with_capacity(36);
+    data.extend_from_slice(&ERC20_BALANCE_OF_SELECTOR);
+    data.extend_from_slice(&[0_u8; 12]);
+    data.extend_from_slice(&decode_evm_address(owner)?);
+    let value = rpc_string(
+        client,
+        rpc_url,
+        "eth_call",
+        json!([{"to": token, "data": format!("0x{}", hex::encode(data))}, "latest"]),
+    )
+    .await?;
+    parse_hex_u128(&value).with_context(|| format!("parse balanceOf response of token {token}"))
+}
+
+fn rpc_client() -> Result<Client> {
+    Client::builder()
+        .timeout(RPC_TIMEOUT)
+        .build()
+        .context("build chain RPC client")
+}
+
 fn resolve_chain_config(payment: &PaymentTransaction) -> Result<ChainConfig> {
     let network = payment
         .network
         .as_deref()
-        .map(canonical_network)
         .ok_or_else(|| anyhow::anyhow!("x402 chain payment requires network"))?;
-    let (chain_id, rpc_url) = match network.as_str() {
-        "base" => (8453, chain_rpc_url("base", BASE_RPC_URL)),
-        "base-sepolia" => (84532, chain_rpc_url("base-sepolia", BASE_SEPOLIA_RPC_URL)),
-        _ => bail!("x402 chain payment does not support network {network}"),
+    let Some(chain) = supported_chain(network) else {
+        bail!(
+            "x402 chain payment does not support network {}",
+            network.trim().to_ascii_lowercase()
+        );
     };
-    let asset = metadata_asset(payment).or_else(|| default_asset(&network, &payment.currency));
+    let asset = metadata_asset(payment).or_else(|| default_asset(chain, &payment.currency));
     let Some(asset) = asset else {
         bail!(
-            "x402 chain payment has no ERC20 asset configured for {} on {network}",
-            payment.currency
+            "x402 chain payment has no ERC20 asset configured for {} on {}",
+            payment.currency,
+            chain.network
         );
     };
     required_payment_address(Some(&asset), "asset")?;
     Ok(ChainConfig {
-        chain_id,
-        network: match network.as_str() {
-            "base" => "eip155:8453",
-            "base-sepolia" => "eip155:84532",
-            _ => unreachable!("unsupported network checked above"),
-        },
-        rpc_url,
+        chain_id: chain.chain_id,
+        network: chain.caip2,
+        native_symbol: chain.native_symbol,
+        rpc_url: chain_rpc_url(chain),
         asset,
     })
 }
 
-fn chain_rpc_url(network: &str, default_url: &str) -> String {
-    let _ = network;
+/// RPC endpoint of a chain: `WATTETHERIA_EVM_RPC_URL_<NETWORK>` when set (for
+/// example `WATTETHERIA_EVM_RPC_URL_BASE`), else the public default.
+fn chain_rpc_url(chain: &SupportedChain) -> String {
     #[cfg(test)]
-    if network == "base-sepolia"
-        && let Some(value) = TEST_BASE_SEPOLIA_RPC_URL
-            .lock()
-            .expect("test rpc url lock")
-            .clone()
     {
-        return value;
+        let _ = (chain, RPC_URL_ENV_PREFIX);
+        TEST_RPC_URL
+            .with(|url| url.borrow().clone())
+            .unwrap_or_else(|| TEST_UNSET_RPC_URL.to_owned())
     }
-    default_url.to_owned()
+    #[cfg(not(test))]
+    {
+        let env_key = format!(
+            "{RPC_URL_ENV_PREFIX}{}",
+            chain.network.to_ascii_uppercase().replace('-', "_")
+        );
+        std::env::var(env_key)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| chain.default_rpc_url.to_owned())
+    }
 }
 
 fn metadata_asset(payment: &PaymentTransaction) -> Option<String> {
@@ -196,36 +537,30 @@ fn metadata_asset(payment: &PaymentTransaction) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn default_asset(network: &str, currency: &str) -> Option<String> {
-    let currency = currency.trim().to_ascii_uppercase();
-    match (network, currency.as_str()) {
-        ("base", "USDC") => Some(BASE_USDC.to_owned()),
-        ("base", "USDT") => Some(BASE_USDT.to_owned()),
-        ("base-sepolia", "USDC") => Some(BASE_SEPOLIA_USDC.to_owned()),
-        _ => None,
-    }
+fn default_asset(chain: &SupportedChain, currency: &str) -> Option<String> {
+    chain
+        .tokens
+        .iter()
+        .find(|token| token.symbol.eq_ignore_ascii_case(currency.trim()))
+        .map(|token| token.address.to_owned())
 }
 
-fn export_payment_secret(
-    data_dir: &Path,
-    payment: &PaymentTransaction,
-    sender_address: &str,
-) -> Result<[u8; 32]> {
+/// Signing key of the local wallet that owns `sender_address`. A wallet key
+/// works on every supported chain, so the payment's network is not compared.
+fn export_payment_secret(data_dir: &Path, sender_address: &str) -> Result<[u8; 32]> {
     let wallet_state = open_local_wallet(data_dir).context("open local wallet")?;
-    let payment_network = payment.network.as_deref().map(canonical_network);
     let account = wallet_state
         .profile
         .payment_accounts
         .iter()
         .find(|account| {
             account.kind == PaymentAccountKind::Web3Evm
+                && account.status == PaymentAccountStatus::Active
                 && account.key_handle.is_some()
                 && account
                     .address
                     .as_deref()
                     .is_some_and(|address| address.eq_ignore_ascii_case(sender_address))
-                && account.rail.eq_ignore_ascii_case(&payment.rail)
-                && account.network.as_deref().map(canonical_network) == payment_network
         })
         .ok_or_else(|| anyhow::anyhow!("local signing payment account not found for sender"))?;
     let key_handle = account
@@ -239,13 +574,24 @@ fn export_payment_secret(
         .context("export payment account secret")
 }
 
-async fn submit_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Value> {
-    let client = Client::new();
+async fn prepare_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Value> {
+    let client = rpc_client()?;
     let rpc_chain_id = rpc_hex_u64(&client, request.rpc_url, "eth_chainId", json!([])).await?;
     if rpc_chain_id != request.chain_id {
         bail!(
             "RPC chain id {rpc_chain_id} does not match payment network chain id {}",
             request.chain_id
+        );
+    }
+    let token_balance =
+        erc20_balance_of(&client, request.rpc_url, request.token, request.from).await?;
+    if token_balance < request.amount {
+        bail!(
+            "insufficient {} balance on {}: wallet {} holds {token_balance} base units, payment needs {}",
+            request.currency,
+            request.network,
+            request.from,
+            request.amount
         );
     }
     let nonce = rpc_hex_u64(
@@ -270,7 +616,25 @@ async fn submit_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Valu
     )
     .await?
     .saturating_add(20_000);
-    let raw_tx = sign_legacy_erc20_transaction(
+    let native_balance = rpc_hex_u128(
+        &client,
+        request.rpc_url,
+        "eth_getBalance",
+        json!([request.from, "latest"]),
+    )
+    .await?;
+    let gas_cost = gas_price.saturating_mul(u128::from(gas_limit));
+    if native_balance < gas_cost {
+        bail!(
+            "insufficient {symbol} for gas on {}: wallet {} holds {} {symbol}, the transfer needs about {} {symbol}; send {symbol} to this wallet first",
+            request.network,
+            request.from,
+            format_units(native_balance, 18),
+            format_units(gas_cost, 18),
+            symbol = request.native_symbol,
+        );
+    }
+    let raw_transaction = sign_legacy_erc20_transaction(
         request.chain_id,
         nonce,
         gas_price,
@@ -279,17 +643,13 @@ async fn submit_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Valu
         &data,
         request.secret,
     )?;
-    let tx_hash = rpc_string(
-        &client,
-        request.rpc_url,
-        "eth_sendRawTransaction",
-        json!([raw_tx]),
-    )
-    .await?;
+    let raw_bytes = hex::decode(&raw_transaction[2..]).context("decode signed transaction")?;
+    let tx_hash = format!("0x{}", hex::encode(Keccak256::digest(&raw_bytes)));
     Ok(json!({
         "success": true,
         "payer": request.from,
         "transaction": tx_hash,
+        "rawTransaction": raw_transaction,
         "network": request.network,
         "amount": request.amount.to_string(),
         "payTo": request.to,
@@ -302,7 +662,7 @@ async fn verify_erc20_transfer_receipt(
     config: &ChainConfig,
     expected: EvmReceiptExpectations<'_>,
 ) -> Result<()> {
-    let client = Client::new();
+    let client = rpc_client()?;
     let rpc_chain_id = rpc_hex_u64(&client, &config.rpc_url, "eth_chainId", json!([])).await?;
     if rpc_chain_id != config.chain_id {
         bail!(
@@ -549,14 +909,6 @@ fn is_evm_transaction_hash(value: &str) -> bool {
             .all(|character| character.is_ascii_hexdigit())
 }
 
-fn canonical_network(network: &str) -> String {
-    match network.trim().to_ascii_lowercase().as_str() {
-        "base" | "base-mainnet" | "eip155:8453" | "8453" => "base".to_owned(),
-        "base-sepolia" | "base_sepolia" | "eip155:84532" | "84532" => "base-sepolia".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 fn rlp_u64(value: u64) -> Vec<u8> {
     rlp_u128(u128::from(value))
 }
@@ -653,41 +1005,149 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn submit_erc20_transfer_posts_signed_transaction_and_returns_receipt() {
-        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let app = Router::new()
-            .route("/", post(mock_rpc))
-            .with_state(calls.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let secret = hex_secret("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318");
+    #[test]
+    fn supported_chain_resolves_names_aliases_and_chain_ids() {
+        assert_eq!(supported_chain("Base").unwrap().chain_id, 8453);
+        assert_eq!(supported_chain("eip155:137").unwrap().network, "polygon");
+        assert_eq!(supported_chain("42161").unwrap().network, "arbitrum");
+        assert_eq!(supported_chain("arbitrum-one").unwrap().network, "arbitrum");
+        assert_eq!(supported_chain("0x14a34").unwrap().network, "base-sepolia");
+        assert_eq!(supported_chain("base_sepolia").unwrap().chain_id, 84532);
+        assert!(supported_chain("ethereum").is_none());
+    }
 
-        let receipt = submit_erc20_transfer(Erc20TransferRequest {
-            rpc_url: &format!("http://{addr}"),
+    #[test]
+    fn format_units_trims_trailing_zeros() {
+        assert_eq!(format_units(2_500_000, 6), "2.5");
+        assert_eq!(format_units(3_000_000, 6), "3");
+        assert_eq!(format_units(1, 6), "0.000001");
+        assert_eq!(format_units(0, 18), "0");
+    }
+
+    fn transfer_request(rpc_url: &str) -> Erc20TransferRequest<'_> {
+        Erc20TransferRequest {
+            rpc_url,
             chain_id: 84532,
             network: "eip155:84532",
-            secret,
-            from: "0x1111111111111111111111111111111111111111",
+            native_symbol: "ETH",
+            secret: hex_secret("4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"),
+            from: TEST_SENDER,
             token: BASE_SEPOLIA_USDC,
-            to: "0x2222222222222222222222222222222222222222",
+            currency: "USDC",
+            to: TEST_RECIPIENT,
             amount: 2_500_000,
-        })
-        .await
-        .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_erc20_transfer_signs_without_broadcasting() {
+        let (rpc_url, calls, server) = spawn_mock_rpc(json!({})).await;
+
+        let receipt = prepare_erc20_transfer(transfer_request(&rpc_url))
+            .await
+            .unwrap();
 
         assert_eq!(receipt["success"].as_bool(), Some(true));
-        assert_eq!(receipt["transaction"].as_str(), Some(TEST_TX_HASH));
         assert_eq!(receipt["network"].as_str(), Some("eip155:84532"));
-        let calls = calls.lock().await;
-        assert_eq!(calls.len(), 5);
-        assert_eq!(calls[4]["method"].as_str(), Some("eth_sendRawTransaction"));
-        let raw = calls[4]["params"][0].as_str().unwrap();
+        let raw = receipt["rawTransaction"].as_str().unwrap();
         assert!(raw.starts_with("0x"));
         assert!(raw.len() > 200);
+        let expected_hash = format!(
+            "0x{}",
+            hex::encode(Keccak256::digest(hex::decode(&raw[2..]).unwrap()))
+        );
+        assert_eq!(
+            receipt["transaction"].as_str(),
+            Some(expected_hash.as_str())
+        );
+        let calls = calls.lock().await;
+        assert!(
+            calls
+                .iter()
+                .all(|call| call["method"].as_str() != Some("eth_sendRawTransaction"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_erc20_transfer_rejects_insufficient_token_balance() {
+        let (rpc_url, _calls, server) = spawn_mock_rpc(json!({"eth_call": "0x0"})).await;
+
+        let error = prepare_erc20_transfer(transfer_request(&rpc_url))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("insufficient USDC balance"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_erc20_transfer_rejects_missing_gas_token() {
+        let (rpc_url, _calls, server) = spawn_mock_rpc(json!({"eth_getBalance": "0x0"})).await;
+
+        let error = prepare_erc20_transfer(transfer_request(&rpc_url))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("insufficient ETH for gas"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn broadcast_raw_transaction_sends_only_when_chain_does_not_know_it() {
+        let (rpc_url, calls, server) = spawn_mock_rpc(json!({})).await;
+        broadcast_raw_transaction(&rpc_url, TEST_TX_HASH, "0xf86b")
+            .await
+            .unwrap();
+        assert!(
+            calls
+                .lock()
+                .await
+                .iter()
+                .any(|call| call["method"].as_str() == Some("eth_sendRawTransaction"))
+        );
+        server.abort();
+
+        let (rpc_url, calls, server) =
+            spawn_mock_rpc(json!({"eth_getTransactionByHash": {"hash": TEST_TX_HASH}})).await;
+        broadcast_raw_transaction(&rpc_url, TEST_TX_HASH, "0xf86b")
+            .await
+            .unwrap();
+        assert!(
+            calls
+                .lock()
+                .await
+                .iter()
+                .all(|call| call["method"].as_str() != Some("eth_sendRawTransaction"))
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_transaction_reports_mined_pending_and_reverted() {
+        let (rpc_url, _calls, server) = spawn_mock_rpc(json!({})).await;
+        assert!(
+            wait_for_transaction(&rpc_url, TEST_TX_HASH, 1)
+                .await
+                .unwrap()
+        );
+        server.abort();
+
+        let (rpc_url, _calls, server) =
+            spawn_mock_rpc(json!({"eth_getTransactionReceipt": null})).await;
+        assert!(
+            !wait_for_transaction(&rpc_url, TEST_TX_HASH, 1)
+                .await
+                .unwrap()
+        );
+        server.abort();
+
+        let (rpc_url, _calls, server) =
+            spawn_mock_rpc(json!({"eth_getTransactionReceipt": {"status": "0x0"}})).await;
+        let error = wait_for_transaction(&rpc_url, TEST_TX_HASH, 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not succeed on chain"));
         server.abort();
     }
 
@@ -707,6 +1167,7 @@ mod tests {
             &ChainConfig {
                 chain_id: 84532,
                 network: "eip155:84532",
+                native_symbol: "ETH",
                 rpc_url: format!("http://{addr}"),
                 asset: BASE_SEPOLIA_USDC.to_owned(),
             },
@@ -740,6 +1201,7 @@ mod tests {
             &ChainConfig {
                 chain_id: 84532,
                 network: "eip155:84532",
+                native_symbol: "ETH",
                 rpc_url: format!("http://{addr}"),
                 asset: BASE_SEPOLIA_USDC.to_owned(),
             },
@@ -767,20 +1229,61 @@ mod tests {
         Json(payload): Json<Value>,
     ) -> Json<Value> {
         calls.lock().await.push(payload.clone());
-        let result = match payload["method"].as_str().unwrap() {
-            "eth_chainId" => json!("0x14a34"),
-            "eth_getTransactionCount" => json!("0x0"),
-            "eth_gasPrice" => json!("0x3b9aca00"),
-            "eth_estimateGas" => json!("0x186a0"),
-            "eth_sendRawTransaction" => json!(TEST_TX_HASH),
-            "eth_getTransactionReceipt" => json!(matching_transaction_receipt()),
-            method => json!({"unexpected": method}),
-        };
+        let result = default_rpc_result(payload["method"].as_str().unwrap());
         Json(json!({
             "jsonrpc": "2.0",
             "id": payload["id"].clone(),
             "result": result,
         }))
+    }
+
+    fn default_rpc_result(method: &str) -> Value {
+        match method {
+            "eth_chainId" => json!("0x14a34"),
+            "eth_getTransactionCount" => json!("0x0"),
+            "eth_gasPrice" => json!("0x3b9aca00"),
+            "eth_estimateGas" => json!("0x186a0"),
+            "eth_call" => json!(u256_hex(10_000_000)),
+            "eth_getBalance" => json!("0xde0b6b3a7640000"),
+            "eth_getTransactionByHash" => Value::Null,
+            "eth_sendRawTransaction" => json!(TEST_TX_HASH),
+            "eth_getTransactionReceipt" => json!(matching_transaction_receipt()),
+            method => json!({"unexpected": method}),
+        }
+    }
+
+    type MockRpcState = (Arc<Mutex<Vec<Value>>>, Arc<Value>);
+
+    /// A mock chain RPC whose answers can be overridden per method.
+    async fn spawn_mock_rpc(
+        overrides: Value,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+        async fn handler(
+            State((calls, overrides)): State<MockRpcState>,
+            Json(payload): Json<Value>,
+        ) -> Json<Value> {
+            calls.lock().await.push(payload.clone());
+            let method = payload["method"].as_str().unwrap();
+            let result = overrides
+                .get(method)
+                .cloned()
+                .unwrap_or_else(|| default_rpc_result(method));
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": payload["id"].clone(),
+                "result": result,
+            }))
+        }
+        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let app = Router::new()
+            .route("/", post(handler))
+            .with_state((calls.clone(), Arc::new(overrides)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), calls, server)
     }
 
     fn hex_secret(value: &str) -> [u8; 32] {

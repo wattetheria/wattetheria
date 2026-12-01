@@ -660,3 +660,56 @@ async fn agent_events_payment_sync_rejects_binding_with_mismatched_sender_addres
         "rejected event must not reach the ledger"
     );
 }
+
+#[tokio::test]
+async fn agent_events_payment_sync_refuses_settled_chain_payment_to_a_foreign_address() {
+    let (_dir, router, _token, _policy_engine, state) = build_test_app(20);
+    let fixture = build_remote_binding_fixture();
+    let payment_id = "payment-settled-foreign-address-1";
+    let mut event = payment_event_with_optional_extras(
+        &state.agent_did,
+        &fixture.remote_agent_did,
+        payment_id,
+        "12D3KooRemotePeer",
+        None,
+        Some(&fixture.binding),
+    );
+    event["event"]["event_type"] = json!("payment_update");
+    let message = &mut event["event"]["payload"]["agent_envelope"]["message"];
+    message["message_kind"] = json!("payment_settled");
+    message["payment"]["status"] = json!("settled");
+    message["payment"]["sender_address"] = fixture.binding["payment_address"].clone();
+    message["payment"]["settlement_receipt"] = json!({
+        "success": true,
+        "payer": fixture.binding["payment_address"],
+        "transaction": "0x89c91c789e57059b17285e7ba1716a1f5ff4c5dace0ea5a5135f26158d0421b9",
+        "network": "eip155:84532",
+        "amount": "1000"
+    });
+    sign_payment_event_with_wallet_key(
+        &mut event,
+        &fixture.keystore,
+        &fixture.agent_key_handle,
+        &fixture.remote_agent_did,
+    );
+
+    let response = request_json(
+        router,
+        Request::post("/agent-events")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(event.to_string()))
+            .expect("request"),
+    )
+    .await;
+
+    assert_eq!(
+        response["error"].as_str(),
+        Some("settled chain payment is not paid to one of this agent's wallets"),
+        "{response}"
+    );
+    let ledger = state.payment_ledger.lock().await;
+    assert!(
+        ledger.get(payment_id).is_none(),
+        "rejected event must not reach the ledger"
+    );
+}

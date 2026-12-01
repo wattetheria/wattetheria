@@ -263,7 +263,7 @@ pub(super) fn group_of(name: &str) -> &'static str {
         name if name.starts_with("card_") => "cards",
         name if name.contains("servicenet") || name.contains("service_agent") => "services",
         name if name.contains("mission") => "missions",
-        name if name.contains("payment") => "payments",
+        name if name.contains("payment") || name.contains("chain_wallet") => "payments",
         name if name.contains("hive") => "hives",
         name if name.contains("board_") => "board",
         name if name.contains("friend") || name.contains("_dm_") => "friends",

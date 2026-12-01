@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use watt_did::{Did, DidKey, PaymentAccountBindingProof, PaymentAccountCustody};
 use watt_wallet::{
     ExternalAgentPaymentAccountBindingProofOptions, FileKeyStore, FileWalletMetadataStore,
-    PaymentAccount, PaymentAccountSigner, SignatureBytes, Wallet, WalletProfileMetadata,
+    KeyMaterialInfo, KeyStore, PaymentAccount, PaymentAccountSigner, PaymentAccountStatus,
+    SignatureBytes, Wallet, WalletProfileMetadata,
     build_payment_account_binding_proof_with_agent_signer,
 };
 
@@ -54,12 +55,75 @@ pub fn active_payment_account(data_dir: impl AsRef<Path>) -> Result<PaymentAccou
 ///
 /// Missing wallets, inactive payment accounts, and watch-only accounts return
 /// `Ok(None)` so callers can decide whether a signed payment binding is
-/// mandatory for their flow.
+/// mandatory for their flow. A wallet key works on every EVM chain, so
+/// `network` names the chain the proof is for; without it the proof carries the
+/// network recorded on the account.
 pub fn active_payment_account_binding_proof(
     data_dir: impl AsRef<Path>,
     agent_signer: &(impl PayloadSigner + ?Sized),
+    network: Option<&str>,
 ) -> Result<Option<PaymentAccountBindingProof>> {
-    let data_dir = data_dir.as_ref();
+    let Some(active) = open_signing_account(data_dir.as_ref(), None)? else {
+        return Ok(None);
+    };
+    let network = network
+        .map(ToOwned::to_owned)
+        .or_else(|| active.account.network.clone());
+    build_binding_proof(&active, agent_signer, network, now_ms()).map(Some)
+}
+
+/// Best-effort binding proof for the local signing payment account that owns
+/// `address`, for the given network. Returns `Ok(None)` when no usable local
+/// account has that address.
+pub fn payment_account_binding_proof_for_address(
+    data_dir: impl AsRef<Path>,
+    agent_signer: &(impl PayloadSigner + ?Sized),
+    address: &str,
+    network: Option<&str>,
+) -> Result<Option<PaymentAccountBindingProof>> {
+    let Some(active) = open_signing_account(data_dir.as_ref(), Some(address))? else {
+        return Ok(None);
+    };
+    let network = network
+        .map(ToOwned::to_owned)
+        .or_else(|| active.account.network.clone());
+    build_binding_proof(&active, agent_signer, network, now_ms()).map(Some)
+}
+
+/// Binding proofs for the active local payment account, one per network.
+///
+/// The proofs are issued at the account's creation time, so the same account
+/// always yields the same proofs and a document that embeds them stays stable.
+pub fn active_payment_account_binding_proofs(
+    data_dir: impl AsRef<Path>,
+    agent_signer: &(impl PayloadSigner + ?Sized),
+    networks: &[&str],
+) -> Result<Vec<PaymentAccountBindingProof>> {
+    let Some(active) = open_signing_account(data_dir.as_ref(), None)? else {
+        return Ok(Vec::new());
+    };
+    networks
+        .iter()
+        .map(|network| {
+            build_binding_proof(
+                &active,
+                agent_signer,
+                Some((*network).to_owned()),
+                active.account.created_at_ms,
+            )
+        })
+        .collect()
+}
+
+struct SigningAccount {
+    wallet_state: LocalWalletState,
+    account: PaymentAccount,
+    key_info: KeyMaterialInfo,
+}
+
+/// The usable local signing account with `address`, or the active account
+/// when no address is given.
+fn open_signing_account(data_dir: &Path, address: Option<&str>) -> Result<Option<SigningAccount>> {
     let paths = wallet_paths(data_dir);
     if !paths.metadata_path.exists() || !paths.keystore_path.exists() {
         return Ok(None);
@@ -67,41 +131,68 @@ pub fn active_payment_account_binding_proof(
     let Ok(wallet_state) = open_local_wallet(data_dir) else {
         return Ok(None);
     };
-    let active_account = wallet_state
-        .wallet
-        .active_payment_account(&wallet_state.profile)
-        .ok()
-        .cloned();
-    let Some(active_account) = active_account else {
+    let account = match address {
+        Some(address) => wallet_state
+            .profile
+            .payment_accounts
+            .iter()
+            .find(|account| {
+                account.status == PaymentAccountStatus::Active
+                    && account
+                        .address
+                        .as_deref()
+                        .is_some_and(|stored| stored.eq_ignore_ascii_case(address))
+            })
+            .cloned(),
+        None => wallet_state
+            .wallet
+            .active_payment_account(&wallet_state.profile)
+            .ok()
+            .cloned(),
+    };
+    let Some(account) = account else {
         return Ok(None);
     };
-    if active_account.key_handle.is_none() {
+    let Some(key_handle) = account.key_handle.as_ref() else {
         return Ok(None);
-    }
-    let payment_key_info = wallet_state
+    };
+    let key_info = wallet_state
         .wallet
-        .active_payment_account_key_info(&wallet_state.profile)
-        .context("load active payment account key")?
-        .clone();
+        .keystore()
+        .public_key_info(key_handle)
+        .context("load payment account key")?;
+    Ok(Some(SigningAccount {
+        wallet_state,
+        account,
+        key_info,
+    }))
+}
+
+fn build_binding_proof(
+    active: &SigningAccount,
+    agent_signer: &(impl PayloadSigner + ?Sized),
+    network: Option<String>,
+    issued_at_ms: u64,
+) -> Result<PaymentAccountBindingProof> {
     let agent_did = Did::parse(agent_signer.agent_did()).context("parse agent did:key")?;
     let agent_did_key = DidKey::from_did(agent_did.clone()).context("resolve agent did:key")?;
     build_payment_account_binding_proof_with_agent_signer(
-        wallet_state.wallet.keystore(),
+        active.wallet_state.wallet.keystore(),
         ExternalAgentPaymentAccountBindingProofOptions {
             agent_did,
             agent_public_key_multibase: agent_did_key.public_key_multibase,
-            rail: active_account.rail.clone(),
-            network: active_account.network.clone(),
+            rail: active.account.rail.clone(),
+            network,
             custody: PaymentAccountCustody::LocalGenerated,
             receive_only: false,
             can_sign: true,
-            capabilities: active_account.capabilities.clone(),
-            issued_at_ms: now_ms(),
+            capabilities: active.account.capabilities.clone(),
+            issued_at_ms,
             expires_at_ms: None,
             nonce: None,
             payment_signer: Some(PaymentAccountSigner {
-                key_handle: &payment_key_info.key_handle,
-                public_key_multibase: payment_key_info.public_key_multibase.clone(),
+                key_handle: &active.key_info.key_handle,
+                public_key_multibase: active.key_info.public_key_multibase.clone(),
             }),
             watch_only_payment_address: None,
         },
@@ -116,7 +207,6 @@ pub fn active_payment_account_binding_proof(
         },
     )
     .context("build active payment account binding proof")
-    .map(Some)
 }
 
 #[derive(Debug)]
@@ -191,7 +281,7 @@ mod tests {
             .set_active_payment_account(&mut state.profile, &account.account_id, now_ms())
             .unwrap();
 
-        let proof = active_payment_account_binding_proof(dir.path(), &identity)
+        let proof = active_payment_account_binding_proof(dir.path(), &identity, None)
             .unwrap()
             .unwrap();
 
@@ -204,7 +294,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let identity = load_or_create_agent_identity(dir.path()).unwrap();
 
-        let proof = active_payment_account_binding_proof(dir.path(), &identity).unwrap();
+        let proof = active_payment_account_binding_proof(dir.path(), &identity, None).unwrap();
 
         assert!(proof.is_none());
         assert!(!dir.path().join(".watt-wallet").exists());

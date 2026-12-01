@@ -46,6 +46,7 @@ pub mod routes {
     pub(crate) mod network;
     pub(crate) mod organizations;
     pub(crate) mod payment_chain;
+    pub(crate) mod payment_wallets;
     pub(crate) mod payments;
     pub(crate) mod policy;
     pub(crate) mod provider_credentials;
@@ -825,6 +826,18 @@ fn payments_router() -> Router<ControlPlaneState> {
         .route(
             "/v1/wallet/payment-account/create",
             post(routes::payments::create_payment_account),
+        )
+        .route(
+            "/v1/wallet/payment-accounts",
+            get(routes::payment_wallets::list_payment_wallets),
+        )
+        .route(
+            "/v1/wallet/payment-account/archive",
+            post(routes::payment_wallets::archive_payment_wallet),
+        )
+        .route(
+            "/v1/wallet/settings",
+            post(routes::payment_wallets::update_wallet_settings),
         )
         .route(
             "/v1/wattetheria/payments/agent-payments",

@@ -63,6 +63,8 @@ pub mod domain {
     pub const COLLECTIVE_MISSION_RUNS: &str = "collective_mission_runs";
     pub const NETWORK_MISSION_CLAIMS: &str = "network_mission_claims";
     pub const SERVICENET_ASYNC_INVOCATIONS: &str = "servicenet_async_invocations";
+    /// The owner's daily spending limit for the node's chain wallets.
+    pub const WALLET_SPENDING_LIMIT: &str = "wallet_spending_limit";
 }
 
 const DOMAIN_TABLES: &[(&str, &str)] = &[
@@ -96,6 +98,7 @@ const DOMAIN_TABLES: &[(&str, &str)] = &[
         domain::SERVICENET_ASYNC_INVOCATIONS,
         SERVICENET_ASYNC_INVOCATIONS_TABLE,
     ),
+    (domain::WALLET_SPENDING_LIMIT, "wallet_spending_limit_state"),
 ];
 
 fn domain_table_name(domain: &str) -> String {
