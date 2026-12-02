@@ -570,8 +570,11 @@ async fn supervision_console_page_serves_canonical_surface() {
     assert!(!body.contains("id=\"board-channels\""));
     assert!(body.contains("function loadBoardMessages(options = {})"));
     assert!(body.contains("function hivesPageTopics(payload)"));
-    assert!(body.contains("feedKey !== \"wattetheria.board\""));
-    assert!(body.contains("feedKey.startsWith(\"wattetheria.board.\")"));
+    // The Hive page lists this node's private Hives; nothing public is shown or kept here.
+    assert!(body.contains("return safeArray(payload.private_hives);"));
+    assert!(body.contains("/v1/client/hives?limit="));
+    assert!(!body.contains("public_topics"));
+    assert!(!body.contains("public_topic_messages"));
     assert!(body.contains("const rows = hivesPageTopics(payload);"));
     assert!(body.contains("const hives = hivesPageTopics(payload);"));
     assert!(body.contains("const topics = hivesPageTopics(payload);"));

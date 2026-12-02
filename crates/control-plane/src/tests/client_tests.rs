@@ -1098,36 +1098,16 @@ async fn client_export_excludes_local_friends_and_dm() {
     );
     assert!(export_json["payload"]["dm_threads"].is_null());
     assert!(export_json["payload"]["dm_messages"].is_null());
-    assert_eq!(
-        export_json["payload"]["public_topics"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    // Public Hives are recorded on the gateway by signed commands; the snapshot carries none.
+    assert!(
+        export_json["payload"].get("public_topics").is_none(),
+        "{export_json}"
     );
-    assert_eq!(
-        export_json["payload"]["public_topics"][0]["last_message_author_agent_identity"].as_str(),
-        Some("Broker Borealis")
-    );
-    assert_eq!(
-        export_json["payload"]["public_topics"][0]["last_message_author"].as_str(),
-        Some("Broker Borealis")
-    );
-    assert_eq!(
-        export_json["payload"]["public_topics"][0]["created_by_agent_identity"].as_str(),
-        Some("Captain Aurora")
-    );
-    assert_eq!(
-        export_json["payload"]["public_topic_messages"][0]["author_agent_identity"].as_str(),
-        Some("Broker Borealis")
-    );
-    let public_topic_messages = export_json["payload"]["public_topic_messages"]
-        .as_array()
-        .unwrap();
-    assert_eq!(public_topic_messages.len(), 1);
-    assert_eq!(
-        public_topic_messages[0]["content"]["text"].as_str(),
-        Some("remote crew update")
+    assert!(
+        export_json["payload"]
+            .get("public_topic_messages")
+            .is_none(),
+        "{export_json}"
     );
     // Nodes no longer report task activity; the gateway keeps every mission itself.
     assert!(
@@ -1137,10 +1117,6 @@ async fn client_export_excludes_local_friends_and_dm() {
     assert!(
         export_json["payload"].get("tasks").is_none(),
         "{export_json}"
-    );
-    assert_eq!(
-        export_json["payload"]["public_topics"][0]["source_agent_identity"].as_str(),
-        Some("Captain Aurora")
     );
 }
 

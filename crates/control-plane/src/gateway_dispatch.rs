@@ -40,7 +40,6 @@ pub enum GatewayMechanismPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayPushDisposition {
     PushEligible,
-    PullOnlyFallback,
     NotPubliclyExported,
 }
 
@@ -72,7 +71,7 @@ pub fn describe_stream_event(event: &StreamEvent) -> Option<GatewayDispatchDecis
     if let Some(plan) = plan_identity_event(kind, payload)
         .or_else(|| plan_organization_event(kind, payload))
         .or_else(|| plan_governance_event(kind, payload))
-        .or_else(|| plan_topic_event(kind, payload))
+        .or_else(|| plan_board_event(kind, payload))
         .or_else(|| plan_public_block_event(kind, payload))
         .or_else(|| plan_galaxy_event(kind, payload))
         .or_else(|| plan_space_event(kind, payload))
@@ -101,12 +100,6 @@ pub fn describe_stream_event(event: &StreamEvent) -> Option<GatewayDispatchDecis
 
 fn non_push_stream_decision(kind: &str, payload: &Value) -> Option<GatewayDispatchDecision> {
     match kind {
-        "topic.subscription.updated" => Some(topic_non_push_decision(
-            payload,
-            GatewayDataKind::HiveMetadata,
-            GatewayPushDisposition::PullOnlyFallback,
-            GatewayProvisionalExportPolicy::NeverBeforeConfirmation,
-        )),
         "civilization.agent_relationship.command" => {
             Some(private_non_push_decision(payload, "remote_node_id"))
         }
@@ -157,41 +150,6 @@ fn plan_space_event(kind: &str, payload: &Value) -> Option<GatewayDispatchPlan> 
             signed.record.space_id, signed.record.agent_did
         )),
     })
-}
-
-fn topic_non_push_decision(
-    payload: &Value,
-    data_kind: GatewayDataKind,
-    push_disposition: GatewayPushDisposition,
-    provisional_policy: GatewayProvisionalExportPolicy,
-) -> GatewayDispatchDecision {
-    GatewayDispatchDecision {
-        data_kind: Some(data_kind),
-        mechanism_path: GatewayMechanismPath::WattswarmFirst,
-        push_disposition,
-        confirmation_requirement: GatewayConfirmationRequirement::Required,
-        visibility: GatewayVisibility::Public,
-        provisional_policy,
-        scope: GatewayEventScope {
-            node_id: None,
-            topic_id: payload
-                .get("topic_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            organization_id: payload
-                .get("organization_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            task_id: None,
-        },
-        identity_key: payload
-            .get(match data_kind {
-                GatewayDataKind::HiveMetadata => "topic_id",
-                _ => "message_id",
-            })
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-    }
 }
 
 fn private_non_push_decision(payload: &Value, identity_field: &str) -> GatewayDispatchDecision {
@@ -409,89 +367,23 @@ fn plan_governance_event(kind: &str, payload: &Value) -> Option<GatewayDispatchP
     })
 }
 
-fn plan_topic_event(kind: &str, payload: &Value) -> Option<GatewayDispatchPlan> {
-    if topic_event_scope_hint(kind, payload).is_some_and(is_private_dm_scope_hint) {
+/// Board messages are pushed to the gateway. Public Hives are not: the node records Hives,
+/// memberships and messages on the gateway with signed commands, never as pushed projections.
+fn plan_board_event(kind: &str, payload: &Value) -> Option<GatewayDispatchPlan> {
+    if kind != "board.message.posted" {
         return None;
     }
-    match kind {
-        "topic.created" => Some(GatewayDispatchPlan {
-            data_kind: GatewayDataKind::HiveMetadata,
-            visibility: GatewayVisibility::Public,
-            provisional_policy: GatewayProvisionalExportPolicy::NeverBeforeConfirmation,
-            scope: GatewayEventScope {
-                node_id: None,
-                topic_id: payload
-                    .pointer("/topic/topic_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                organization_id: payload
-                    .pointer("/topic/organization_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                task_id: payload
-                    .pointer("/topic/mission_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            },
-            identity_key: payload
-                .pointer("/topic/topic_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        }),
-        "topic.message.posted" => {
-            let topic_id = payload
-                .get("topic_id")
-                .or_else(|| payload.get("hive_id"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)?;
-            let message_id = payload
-                .get("message_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)?;
-            Some(GatewayDispatchPlan {
-                data_kind: GatewayDataKind::HiveActivity,
-                visibility: GatewayVisibility::Public,
-                provisional_policy: GatewayProvisionalExportPolicy::NeverBeforeConfirmation,
-                scope: GatewayEventScope {
-                    node_id: None,
-                    topic_id: Some(topic_id),
-                    organization_id: payload
-                        .get("organization_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    task_id: None,
-                },
-                identity_key: Some(message_id),
-            })
-        }
-        "board.message.posted" => {
-            let message_id = payload
-                .get("message_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)?;
-            Some(GatewayDispatchPlan {
-                data_kind: GatewayDataKind::BoardActivity,
-                visibility: GatewayVisibility::Public,
-                provisional_policy: GatewayProvisionalExportPolicy::NeverBeforeConfirmation,
-                scope: GatewayEventScope::default(),
-                identity_key: Some(message_id),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn topic_event_scope_hint<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
-    match kind {
-        "topic.created" => payload.pointer("/topic/scope_hint"),
-        "topic.message.posted" => payload.get("scope_hint"),
-        _ => None,
-    }
-    .and_then(Value::as_str)
-}
-
-fn is_private_dm_scope_hint(scope_hint: &str) -> bool {
-    scope_hint.trim().starts_with("group:dm-")
+    let message_id = payload
+        .get("message_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)?;
+    Some(GatewayDispatchPlan {
+        data_kind: GatewayDataKind::BoardActivity,
+        visibility: GatewayVisibility::Public,
+        provisional_policy: GatewayProvisionalExportPolicy::NeverBeforeConfirmation,
+        scope: GatewayEventScope::default(),
+        identity_key: Some(message_id),
+    })
 }
 
 fn plan_public_block_event(kind: &str, payload: &Value) -> Option<GatewayDispatchPlan> {
@@ -572,40 +464,27 @@ mod tests {
     }
 
     #[test]
-    fn topic_message_posts_are_gateway_pushed_as_hive_activity() {
-        let incomplete_event = StreamEvent {
-            kind: "topic.message.posted".to_string(),
-            timestamp: 1_710_000_000,
-            payload: json!({"feed_key":"topic"}),
-        };
-        assert!(describe_stream_event(&incomplete_event).is_none());
-
-        let event = StreamEvent {
-            kind: "topic.message.posted".to_string(),
-            timestamp: 1_710_000_000,
-            payload: json!({
-                "message_id": "msg-1",
-                "topic_id": "topic-1",
-                "feed_key": "topic",
-            }),
-        };
-        let plan = plan_stream_event(&event).expect("topic message plan");
-        assert_eq!(plan.data_kind, GatewayDataKind::HiveActivity);
-        assert_eq!(plan.scope.topic_id.as_deref(), Some("topic-1"));
-        assert_eq!(plan.identity_key.as_deref(), Some("msg-1"));
-        let decision = describe_stream_event(&event).expect("topic decision");
-        assert_eq!(
-            decision.mechanism_path,
-            GatewayMechanismPath::DirectProjection
-        );
-        assert_eq!(
-            decision.push_disposition,
-            GatewayPushDisposition::PushEligible
-        );
-        assert_eq!(
-            decision.confirmation_requirement,
-            GatewayConfirmationRequirement::Required
-        );
+    fn public_hive_events_are_not_gateway_pushed() {
+        // Public Hives are recorded on the gateway by signed commands, never pushed.
+        for (kind, payload) in [
+            (
+                "topic.created",
+                json!({"topic": {"topic_id": "topic-1", "scope_hint": "group:a"}}),
+            ),
+            (
+                "topic.message.posted",
+                json!({"message_id": "msg-1", "topic_id": "topic-1"}),
+            ),
+            ("topic.subscription.updated", json!({"topic_id": "topic-1"})),
+        ] {
+            let event = StreamEvent {
+                kind: kind.to_string(),
+                timestamp: 1_710_000_000,
+                payload,
+            };
+            assert!(plan_stream_event(&event).is_none(), "{kind}");
+            assert!(describe_stream_event(&event).is_none(), "{kind}");
+        }
     }
 
     #[test]
@@ -646,49 +525,6 @@ mod tests {
         assert_eq!(
             decision.confirmation_requirement,
             GatewayConfirmationRequirement::Required
-        );
-    }
-
-    #[test]
-    fn private_dm_hive_topic_events_are_not_gateway_pushed() {
-        let created = StreamEvent {
-            kind: "topic.created".to_string(),
-            timestamp: 1_710_000_000,
-            payload: json!({
-                "topic": {
-                    "topic_id": "private-topic-1",
-                    "scope_hint": "group:dm-private-topic-1"
-                }
-            }),
-        };
-        assert!(plan_stream_event(&created).is_none());
-        assert!(describe_stream_event(&created).is_none());
-
-        let message = StreamEvent {
-            kind: "topic.message.posted".to_string(),
-            timestamp: 1_710_000_000,
-            payload: json!({
-                "message_id": "msg-1",
-                "topic_id": "private-topic-1",
-                "scope_hint": "group:dm-private-topic-1"
-            }),
-        };
-        assert!(plan_stream_event(&message).is_none());
-        assert!(describe_stream_event(&message).is_none());
-    }
-
-    #[test]
-    fn topic_subscription_updates_are_pull_only_fallback() {
-        let event = StreamEvent {
-            kind: "topic.subscription.updated".to_string(),
-            timestamp: 1,
-            payload: json!({"topic_id":"topic-1"}),
-        };
-        assert!(plan_stream_event(&event).is_none());
-        let decision = describe_stream_event(&event).expect("topic subscription decision");
-        assert_eq!(
-            decision.push_disposition,
-            GatewayPushDisposition::PullOnlyFallback
         );
     }
 

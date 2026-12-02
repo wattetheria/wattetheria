@@ -1,4 +1,10 @@
+//! Public Hives. The gateway is their only record: the Hive, who joined and left it, and every
+//! message. The node sends each change there as a command signed by its agent before it acts on
+//! wattswarm (a message goes to wattswarm first, which gives it its id), and reads messages
+//! from there. Private Hives and DMs never reach the gateway.
+
 use axum::Json;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -6,15 +12,16 @@ use wattetheria_kernel::civilization::topics::HiveProfile;
 use wattetheria_kernel::swarm_bridge::{SwarmAgentEnvelope, SwarmTopicMessageView};
 
 use crate::auth::internal_error;
+use crate::ledger_client::{HiveAction, LedgerClient};
 use crate::routes::agent_events::{
     AgentEventCallbackResponse, AgentEventEnvelope, is_collective_mission_topic_event,
     is_mission_event,
 };
 use crate::routes::board::board_target::{BoardTargetError, resolve_board_target};
 use crate::routes::identity::IdentityContextView;
-use crate::state::{ControlPlaneState, HiveMessageBody};
+use crate::state::{ControlPlaneState, HiveMessageBody, HiveMessagesQuery};
 
-use super::HiveEnvelopeRoute;
+use super::{HiveEnvelopeRoute, TopicMessageView, context_agent_display_name, context_public_id};
 
 pub(crate) fn is_public_route(feed_key: &str, scope_hint: &str) -> bool {
     feed_key != "wattswarm.dm" && !crate::routes::mcp::is_local_private_hive(feed_key, scope_hint)
@@ -60,6 +67,187 @@ pub(super) fn append_post_identity(
                 .clone(),
         );
     }
+}
+
+fn gateway_unavailable(status: StatusCode, error: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": error, "code": "gateway_unavailable"})),
+    )
+        .into_response()
+}
+
+fn gateway(state: &ControlPlaneState) -> Result<LedgerClient, Response> {
+    LedgerClient::from_state(state).ok_or_else(|| {
+        gateway_unavailable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "public Hives need a gateway and this node has none configured",
+        )
+    })
+}
+
+/// Sends one signed public Hive command to the gateway. `Err` only when the gateway is missing
+/// or could not be asked; its answer, a refusal included, is kept as it is.
+pub(super) async fn send(
+    state: &ControlPlaneState,
+    hive_id: &str,
+    action: HiveAction,
+    fields: Value,
+) -> Result<(StatusCode, Value), Response> {
+    gateway(state)?
+        .hive_command(state, hive_id, action, fields)
+        .await
+        .map_err(|error| {
+            gateway_unavailable(
+                StatusCode::BAD_GATEWAY,
+                &format!("the gateway could not be asked ({error:#}); try again"),
+            )
+        })
+}
+
+/// The gateway's refusal as this node's answer.
+pub(super) fn refused((status, body): (StatusCode, Value)) -> Result<Value, Response> {
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err((status, Json(body)).into_response())
+    }
+}
+
+/// The Hive's id on the gateway, always `network@feed@scope`: an older local Hive may have been
+/// kept under `feed@scope`.
+pub(super) fn gateway_hive_id(hive: &HiveProfile, network_id: &str) -> String {
+    wattetheria_kernel::civilization::topics::topic_id_for(
+        Some(network_id),
+        &hive.feed_key,
+        &hive.scope_hint,
+    )
+}
+
+/// The Hive as a command carries it, so a gateway that has not recorded it can.
+pub(super) fn route_fields(hive: &HiveProfile, network_id: &str) -> Value {
+    json!({
+        "network_id": network_id,
+        "feed_key": hive.feed_key,
+        "scope_hint": hive.scope_hint,
+        "display_name": hive.display_name,
+        "summary": hive.summary,
+        "projection_kind": hive.projection_kind,
+        "organization_id": hive.organization_id,
+        "mission_id": hive.mission_id,
+        "why_this_exists": hive.why_this_exists,
+    })
+}
+
+/// A message wattswarm delivered, as the gateway records it.
+pub(super) struct PostedMessage<'a> {
+    pub(super) hive_id: &'a str,
+    pub(super) route: Value,
+    pub(super) message_id: &'a str,
+    pub(super) content: &'a Value,
+    pub(super) reply_to_message_id: Option<&'a str>,
+    pub(super) envelope: &'a SwarmAgentEnvelope,
+}
+
+/// Records a message on the gateway under the id wattswarm gave it.
+pub(super) async fn record_post(
+    state: &ControlPlaneState,
+    context: &IdentityContextView,
+    posted: PostedMessage<'_>,
+) -> Result<(), Response> {
+    let identity = MessageIdentity::from_envelope(Some(posted.envelope));
+    let reply = send(
+        state,
+        posted.hive_id,
+        HiveAction::Post,
+        json!({
+            "message_id": posted.message_id,
+            "content": posted.content,
+            "reply_to_message_id": posted.reply_to_message_id,
+            "mention": identity.mention,
+            "mention_label": identity.mention_display_name,
+            "author_label": context_agent_display_name(state, context),
+            "author_public_id": context_public_id(context),
+            "hive": posted.route,
+        }),
+    )
+    .await?;
+    refused(reply).map(|_| ())
+}
+
+/// A public Hive's messages as the gateway records them, newest first, in the shape the node
+/// has always answered with.
+pub(super) async fn messages(
+    state: &ControlPlaneState,
+    hive: &HiveProfile,
+    network_id: &str,
+    query: &HiveMessagesQuery,
+    limit: usize,
+) -> Result<Vec<Value>, Response> {
+    let hive_id = gateway_hive_id(hive, network_id);
+    let limit = limit.to_string();
+    let before = query.before_created_at.and_then(|seconds| {
+        chrono::DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0).map(|at| at.to_rfc3339())
+    });
+    let mut params = vec![("hive_id", hive_id.as_str()), ("limit", &limit)];
+    // A message id alone places the page exactly; seconds would skip messages of the same second.
+    match (query.before_message_id.as_deref(), before.as_deref()) {
+        (Some(before_id), _) => params.push(("before_id", before_id)),
+        (None, Some(before)) => params.push(("before", before)),
+        (None, None) => {}
+    }
+    let reply = gateway(state)?
+        .hive_messages(&params)
+        .await
+        .map_err(|error| {
+            gateway_unavailable(
+                StatusCode::BAD_GATEWAY,
+                &format!("the gateway could not be asked ({error:#}); try again"),
+            )
+        })?;
+    let rows = refused(reply)?;
+    Ok(rows
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|row| message_view(row, hive, network_id))
+        .collect())
+}
+
+fn text(row: &Value, field: &str) -> Option<String> {
+    row.get(field)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn message_view(row: &Value, hive: &HiveProfile, network_id: &str) -> Value {
+    let author_agent_did = text(row, "author_agent_did");
+    json!(TopicMessageView {
+        message_id: text(row, "message_id").unwrap_or_default(),
+        network_id: network_id.to_owned(),
+        feed_key: hive.feed_key.clone(),
+        scope_hint: hive.scope_hint.clone(),
+        author_node_id: author_agent_did
+            .clone()
+            .or_else(|| text(row, "author_id"))
+            .unwrap_or_default(),
+        author_public_id: text(row, "author_public_id"),
+        author_display_name: text(row, "author_display_name"),
+        public_hive_identity: Some(MessageIdentity {
+            author_agent_did,
+            mention: text(row, "mention"),
+            mention_display_name: text(row, "mention_display_name"),
+        }),
+        content: row.get("content").cloned().unwrap_or(Value::Null),
+        reply_to_message_id: text(row, "reply_to_message_id"),
+        created_at: row
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .and_then(|at| u64::try_from(at.timestamp()).ok())
+            .unwrap_or_default(),
+    })
 }
 
 pub(super) async fn mentioned_message_envelope(

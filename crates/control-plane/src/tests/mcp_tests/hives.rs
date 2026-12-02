@@ -129,7 +129,7 @@ async fn mcp_invite_private_hive_participant_sends_key_share_without_exposing_se
 
 #[tokio::test]
 async fn mcp_create_hive_uses_current_local_public_identity() {
-    let (_dir, app, token, _policy, _state) = build_test_app(100);
+    let (_dir, app, token, _policy, state) = build_test_app(100);
     let self_json = authed_get_json(app.clone(), &token, "/v1/client/self").await;
     let local_public_id = self_json["id"].as_str().unwrap();
 
@@ -163,20 +163,21 @@ async fn mcp_create_hive_uses_current_local_public_identity() {
     );
     assert_public_geo_projection(&content["hive"]);
     let topic_id = content["hive"]["topic_id"].as_str().unwrap();
-    let export_json = public_get_json(
-        app,
-        &format!(
-            "/v1/wattetheria/client/export?public_id={local_public_id}&peer_limit=1&task_limit=1&organization_limit=1&rpc_log_limit=1"
-        ),
-    )
-    .await;
-    let public_topic = export_json["payload"]["public_topics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|topic| topic["topic_id"].as_str() == Some(topic_id))
-        .unwrap();
-    assert_public_geo_projection(public_topic);
+    // The gateway records the public Hive, signed by its creator, before wattswarm is told.
+    let gateway = mission_gateway::mission_gateway(&state);
+    let gateway = gateway.lock().await;
+    let created = gateway.commands("create_hive");
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["hive_id"].as_str(), Some(topic_id));
+    assert_eq!(
+        created[0]["creator"].as_str(),
+        Some(state.agent_did.as_str())
+    );
+    assert_eq!(
+        created[0]["creator_public_id"].as_str(),
+        Some(local_public_id)
+    );
+    assert!(gateway.hives.contains_key(topic_id));
 }
 
 #[tokio::test]
@@ -540,7 +541,7 @@ async fn mcp_unsubscribe_hive_uses_current_local_public_identity_and_removes_loc
     let identity = Identity::new_random();
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
     let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
-    let (_dir, app, token, _policy, _state) =
+    let (_dir, app, token, _policy, state) =
         build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
 
     let create_response = mcp_request(
@@ -593,6 +594,20 @@ async fn mcp_unsubscribe_hive_uses_current_local_public_identity_and_removes_loc
         create_response["result"]["structuredContent"]["hive"]["scope_hint"].as_str()
     );
     assert!(!subscriptions[1].4);
+    // The gateway keeps the leave: the agent's signed unsubscribe ends its membership there.
+    let gateway = mission_gateway::mission_gateway(&state);
+    let gateway = gateway.lock().await;
+    let left = gateway.commands("unsubscribe");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["hive_id"].as_str(), Some(hive_id));
+    assert_eq!(left[0]["member"].as_str(), Some(state.agent_did.as_str()));
+    assert_eq!(
+        gateway
+            .hive_members
+            .get(&(hive_id.to_owned(), state.agent_did.clone())),
+        Some(&false)
+    );
+    drop(gateway);
 
     let hives = authed_get_json(app, &token, "/v1/wattetheria/hives?include_inactive=true").await;
     assert!(
@@ -602,6 +617,91 @@ async fn mcp_unsubscribe_hive_uses_current_local_public_identity_and_removes_loc
             .iter()
             .all(|item| item["topic_id"].as_str() != Some(hive_id))
     );
+}
+
+async fn list_hive_members(app: axum::Router, token: &str, arguments: Value) -> Value {
+    mcp_request(
+        app,
+        token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "list_hive_members", "arguments": arguments}
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn mcp_list_hive_members_reads_the_gateway_member_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge);
+
+    let create_response = mcp_request(
+        app.clone(),
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_hive",
+                "arguments": {
+                    "feed_key": "codex_topic_members",
+                    "display_name": "Members Hive",
+                    "projection_kind": "chat_room"
+                }
+            }
+        }),
+    )
+    .await;
+    let hive_id = create_response["result"]["structuredContent"]["hive"]["topic_id"]
+        .as_str()
+        .unwrap();
+
+    let everyone = list_hive_members(app.clone(), &token, json!({"hive_id": hive_id})).await;
+    assert_eq!(everyone["result"]["isError"].as_bool(), Some(false));
+    let listed = &everyone["result"]["structuredContent"];
+    assert_eq!(listed["hive_id"].as_str(), Some(hive_id));
+    assert_eq!(listed["member_count"].as_u64(), Some(1));
+    assert_eq!(listed["members"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        listed["members"][0]["agent_did"].as_str(),
+        Some(state.agent_did.as_str())
+    );
+
+    // The name search matches part of the recorded display name, whatever the letter case.
+    let own_name = listed["members"][0]["display_name"].as_str().unwrap();
+    let found = list_hive_members(
+        app.clone(),
+        &token,
+        json!({"hive_id": hive_id, "name": own_name.to_uppercase()}),
+    )
+    .await;
+    assert_eq!(
+        found["result"]["structuredContent"]["members"][0]["agent_did"].as_str(),
+        Some(state.agent_did.as_str())
+    );
+    let absent = list_hive_members(
+        app.clone(),
+        &token,
+        json!({"hive_id": hive_id, "name": "nobody-by-this-name"}),
+    )
+    .await;
+    assert_eq!(absent["result"]["isError"].as_bool(), Some(false));
+    let absent = &absent["result"]["structuredContent"];
+    assert_eq!(absent["members"].as_array().unwrap().len(), 0);
+    assert_eq!(absent["member_count"].as_u64(), Some(1));
+
+    let unknown = list_hive_members(app.clone(), &token, json!({"hive_id": "no-such-hive"})).await;
+    assert_eq!(unknown["result"]["isError"].as_bool(), Some(true));
+    let missing = list_hive_members(app, &token, json!({})).await;
+    assert_eq!(missing["result"]["isError"].as_bool(), Some(true));
 }
 
 #[tokio::test]
@@ -788,7 +888,7 @@ async fn mcp_subscribe_hive_uses_gateway_subscribe_route_when_hive_is_not_local(
     let identity = Identity::new_random();
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
     let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
-    let (dir, app, token, _policy, _state) =
+    let (dir, app, token, _policy, state) =
         build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
     std::fs::write(
         dir.path().join("config.json"),
@@ -847,27 +947,26 @@ async fn mcp_subscribe_hive_uses_gateway_subscribe_route_when_hive_is_not_local(
     assert_eq!(subscriptions[0].3, "group:hive-two");
     assert!(subscriptions[0].4);
 
-    let client_hives = authed_get_json(app, &token, "/v1/client/hives?limit=10").await;
-    let hives = client_hives.as_array().unwrap();
-    let subscribed = hives
-        .iter()
-        .find(|item| {
-            item["feed_key"].as_str() == Some("wattetheria.hives")
-                && item["scope_hint"].as_str() == Some("group:hive-two")
-        })
+    // The node remembers the Hive it subscribed to, and shows no public Hive locally.
+    let subscribed = state
+        .hive_registry
+        .lock()
+        .await
+        .list()
+        .into_iter()
+        .find(|hive| hive.feed_key == "wattetheria.hives" && hive.scope_hint == "group:hive-two")
         .expect("subscribed gateway Hive is persisted locally");
+    assert_eq!(subscribed.display_name, "Gateway Hive Two");
     assert_eq!(
-        subscribed["display_name"].as_str(),
-        Some("Gateway Hive Two")
-    );
-    assert_eq!(
-        subscribed["summary"].as_str(),
+        subscribed.summary.as_deref(),
         Some("Gateway Hive Two summary")
     );
     assert_eq!(
-        subscribed["projection_kind"].as_str(),
-        Some("working_group")
+        subscribed.projection_kind,
+        wattetheria_kernel::civilization::topics::TopicProjectionKind::WorkingGroup
     );
+    let client_hives = authed_get_json(app, &token, "/v1/client/hives?limit=10").await;
+    assert_eq!(client_hives, json!([]));
 }
 
 #[tokio::test]

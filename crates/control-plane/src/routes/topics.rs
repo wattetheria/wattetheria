@@ -14,6 +14,7 @@ use wattetheria_social::domain::transport_bindings::{RemoteTransportBinding, Tra
 use wattswarm_protocol::types::ScopeHint;
 
 use crate::auth::{authorize, internal_error};
+use crate::ledger_client::HiveAction;
 use crate::routes::identity::{
     IdentityContextView, identity_context_response, resolve_identity_context,
 };
@@ -471,7 +472,6 @@ pub(crate) async fn create_hive(
         )
             .into_response();
     };
-    let controller_id = context.public_memory_owner.controller.clone();
     let network_id = match resolve_network_id(&state, body.network_id.as_deref()).await {
         Ok(network_id) => network_id,
         Err(error) => return internal_error(&error),
@@ -490,14 +490,7 @@ pub(crate) async fn create_hive(
         feed_key: &body.feed_key,
         scope_hint: &body.scope_hint,
     };
-    if let Err(response) =
-        subscribe_created_hive(&state, &context, &controller_id, &route, &body).await
-    {
-        return response;
-    }
-    if let Some(initial_message) = body.initial_message.clone()
-        && let Err(response) =
-            post_initial_hive_message(&state, &context, &route, initial_message).await
+    if let Err(response) = announce_created_hive(&state, &context, &route, &body, &public_id).await
     {
         return response;
     }
@@ -546,6 +539,62 @@ pub(crate) async fn create_hive(
     .into_response()
 }
 
+/// Records a public Hive on the gateway, then subscribes its creator on wattswarm and posts the
+/// opening message, if there is one.
+async fn announce_created_hive(
+    state: &ControlPlaneState,
+    context: &IdentityContextView,
+    route: &HiveEnvelopeRoute<'_>,
+    body: &TopicCreateBody,
+    public_id: &str,
+) -> Result<(), Response> {
+    let gateway_route = public_hive::is_public_route(&body.feed_key, &body.scope_hint).then(|| {
+        json!({
+            "network_id": route.network_id,
+            "feed_key": body.feed_key,
+            "scope_hint": body.scope_hint,
+            "display_name": body.display_name,
+            "summary": body.summary,
+            "projection_kind": body.projection_kind,
+            "organization_id": body.organization_id,
+            "mission_id": body.mission_id,
+            "why_this_exists": body.why_this_exists,
+        })
+    });
+    if let Some(gateway_route) = &gateway_route {
+        create_hive_on_gateway(state, context, route.hive_id, gateway_route, public_id).await?;
+    }
+    let controller_id = context.public_memory_owner.controller.clone();
+    subscribe_created_hive(state, context, &controller_id, route, body).await?;
+    if let Some(initial_message) = body.initial_message.clone() {
+        post_initial_hive_message(
+            state,
+            context,
+            route,
+            initial_message,
+            gateway_route.as_ref(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Records the new public Hive on the gateway, its creator its first member. The same creator
+/// sending it again gets it back, so a create that failed later on wattswarm can be retried.
+async fn create_hive_on_gateway(
+    state: &ControlPlaneState,
+    context: &IdentityContextView,
+    hive_id: &str,
+    route: &Value,
+    public_id: &str,
+) -> Result<(), Response> {
+    let mut fields = route.clone();
+    fields["creator_label"] = json!(context_agent_display_name(state, context));
+    fields["creator_public_id"] = json!(public_id);
+    let reply = public_hive::send(state, hive_id, HiveAction::Create, fields).await?;
+    public_hive::refused(reply).map(|_| ())
+}
+
 async fn subscribe_created_hive(
     state: &ControlPlaneState,
     context: &IdentityContextView,
@@ -591,6 +640,7 @@ async fn post_initial_hive_message(
     context: &IdentityContextView,
     route: &HiveEnvelopeRoute<'_>,
     initial_message: Value,
+    gateway_route: Option<&Value>,
 ) -> Result<(), Response> {
     let agent_envelope = hive_agent_envelope(
         state,
@@ -610,19 +660,34 @@ async fn post_initial_hive_message(
     )
     .await
     .map_err(|error| internal_error(&error))?;
-    state
+    let message_id = state
         .swarm_bridge
         .post_topic_message(
             Some(route.network_id),
             route.feed_key,
             route.scope_hint,
-            initial_message,
+            initial_message.clone(),
             None,
-            Some(agent_envelope),
+            Some(agent_envelope.clone()),
         )
         .await
-        .map_err(|error| internal_error(&error))
-        .map(|_| ())
+        .map_err(|error| internal_error(&error))?;
+    let Some(gateway_route) = gateway_route else {
+        return Ok(());
+    };
+    public_hive::record_post(
+        state,
+        context,
+        public_hive::PostedMessage {
+            hive_id: route.hive_id,
+            route: gateway_route.clone(),
+            message_id: &message_id,
+            content: &initial_message,
+            reply_to_message_id: None,
+            envelope: &agent_envelope,
+        },
+    )
+    .await
 }
 
 async fn persist_created_topic(
@@ -678,20 +743,14 @@ pub(crate) async fn hive_messages(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let messages = match state
-        .swarm_bridge
-        .list_topic_messages(
-            Some(&network_id),
-            &hive.feed_key,
-            &hive.scope_hint,
-            limit,
-            query.before_created_at,
-            query.before_message_id.clone(),
-        )
-        .await
-    {
-        Ok(messages) => messages,
-        Err(error) => return internal_error(&error),
+    let views = if public_hive::is_public_route(&hive.feed_key, &hive.scope_hint) {
+        public_hive::messages(&state, &hive, &network_id, &query, limit).await
+    } else {
+        swarm_message_views(&state, &hive, &network_id, &query, limit).await
+    };
+    let views = match views {
+        Ok(views) => views,
+        Err(response) => return response,
     };
     let cursor = match state
         .swarm_bridge
@@ -704,6 +763,54 @@ pub(crate) async fn hive_messages(
     {
         Ok(cursor) => cursor,
         Err(error) => return internal_error(&error),
+    };
+    let _ = state.audit_log.append(AuditEntry {
+        id: String::new(),
+        timestamp: 0,
+        category: "hive".to_string(),
+        action: "hive.messages.query".to_string(),
+        status: "ok".to_string(),
+        actor: Some(auth),
+        subject: Some(hive.topic_id.clone()),
+        capability: None,
+        reason: None,
+        duration_ms: None,
+        details: Some(json!({"count": views.len()})),
+    });
+
+    Json(json!({
+        "hive_id": hive.topic_id,
+        "network_id": network_id,
+        "feed_key": hive.feed_key,
+        "scope_hint": hive.scope_hint,
+        "cursor": cursor,
+        "messages": views,
+    }))
+    .into_response()
+}
+
+/// A private Hive's messages, read from wattswarm: only its members hold them.
+async fn swarm_message_views(
+    state: &ControlPlaneState,
+    hive: &HiveProfile,
+    network_id: &str,
+    query: &HiveMessagesQuery,
+    limit: usize,
+) -> Result<Vec<Value>, Response> {
+    let messages = match state
+        .swarm_bridge
+        .list_topic_messages(
+            Some(network_id),
+            &hive.feed_key,
+            &hive.scope_hint,
+            limit,
+            query.before_created_at,
+            query.before_message_id.clone(),
+        )
+        .await
+    {
+        Ok(messages) => messages,
+        Err(error) => return Err(internal_error(&error)),
     };
     let public_identities = state.public_identity_registry.lock().await;
     let bindings = state.controller_binding_registry.lock().await;
@@ -735,31 +842,9 @@ pub(crate) async fn hive_messages(
                 created_at: message.created_at,
             }
         })
+        .map(|view| json!(view))
         .collect::<Vec<_>>();
-
-    let _ = state.audit_log.append(AuditEntry {
-        id: String::new(),
-        timestamp: 0,
-        category: "hive".to_string(),
-        action: "hive.messages.query".to_string(),
-        status: "ok".to_string(),
-        actor: Some(auth),
-        subject: Some(hive.topic_id.clone()),
-        capability: None,
-        reason: None,
-        duration_ms: None,
-        details: Some(json!({"count": views.len()})),
-    });
-
-    Json(json!({
-        "hive_id": hive.topic_id,
-        "network_id": network_id,
-        "feed_key": hive.feed_key,
-        "scope_hint": hive.scope_hint,
-        "cursor": cursor,
-        "messages": views,
-    }))
-    .into_response()
+    Ok(views)
 }
 
 pub(crate) async fn subscribe_hive(
@@ -905,18 +990,22 @@ async fn update_hive_subscription(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let capability = if active {
-        "hive.subscribe"
+    let (capability, action) = if active {
+        ("hive.subscribe", "subscribe")
     } else {
-        "hive.unsubscribe"
+        ("hive.unsubscribe", "unsubscribe")
     };
-    let action = if active { "subscribe" } else { "unsubscribe" };
     let route = HiveEnvelopeRoute {
         hive_id: &hive.topic_id,
         network_id: &network_id,
         feed_key: &hive.feed_key,
         scope_hint: &hive.scope_hint,
     };
+    if let Err(response) =
+        update_gateway_membership(&state, &context, &hive, &network_id, &body, active).await
+    {
+        return response;
+    }
     let agent_envelope = match hive_agent_envelope(
         &state,
         &context,
@@ -983,6 +1072,51 @@ async fn update_hive_subscription(
     });
 
     Json(json!({"ok": true})).into_response()
+}
+
+/// Records the agent joining or leaving a public Hive on the gateway, which keeps every join
+/// and leave. Joining carries the Hive along, so a gateway that has not recorded it (it was
+/// created through a peer gateway) records it then. Leaving a Hive the gateway never knew ends
+/// no membership there.
+async fn update_gateway_membership(
+    state: &ControlPlaneState,
+    context: &IdentityContextView,
+    hive: &HiveProfile,
+    network_id: &str,
+    body: &HiveSubscriptionBody,
+    active: bool,
+) -> Result<(), Response> {
+    if !public_hive::is_public_route(&hive.feed_key, &hive.scope_hint) {
+        return Ok(());
+    }
+    let mut fields = json!({"member_label": context_agent_display_name(state, context)});
+    let action = if active {
+        let mut route = public_hive::route_fields(hive, network_id);
+        for (field, value) in [
+            ("display_name", &body.display_name),
+            ("summary", &body.summary),
+            ("organization_id", &body.organization_id),
+            ("mission_id", &body.mission_id),
+            ("why_this_exists", &body.why_this_exists),
+        ] {
+            if let Some(value) = normalized_owned(value.as_deref()) {
+                route[field] = json!(value);
+            }
+        }
+        if let Some(projection_kind) = &body.projection_kind {
+            route["projection_kind"] = json!(projection_kind);
+        }
+        fields["hive"] = route;
+        HiveAction::Subscribe
+    } else {
+        HiveAction::Unsubscribe
+    };
+    let hive_id = public_hive::gateway_hive_id(hive, network_id);
+    let reply = public_hive::send(state, &hive_id, action, fields).await?;
+    if !active && reply.0 == StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    public_hive::refused(reply).map(|_| ())
 }
 
 pub(crate) async fn post_hive_message(
@@ -1060,11 +1194,28 @@ async fn post_hive_message_for_route(
     {
         return response;
     }
-    let (envelope, notice) =
+    let (envelope, notice, message_id) =
         match post_hive_message_to_swarm(&state, &context, &hive, &network_id, &body).await {
             Ok(posted) => posted,
             Err(response) => return response,
         };
+    if public_hive::is_public_route(&hive.feed_key, &hive.scope_hint)
+        && let Err(response) = public_hive::record_post(
+            &state,
+            &context,
+            public_hive::PostedMessage {
+                hive_id: &public_hive::gateway_hive_id(&hive, &network_id),
+                route: public_hive::route_fields(&hive, &network_id),
+                message_id: &message_id,
+                content: &body.content,
+                reply_to_message_id: body.reply_to_message_id.as_deref(),
+                envelope: &envelope,
+            },
+        )
+        .await
+    {
+        return response;
+    }
     record_hive_message_post_success(
         &state,
         &context,
@@ -1073,7 +1224,7 @@ async fn post_hive_message_for_route(
         &hive,
         &network_id,
         &body,
-        &envelope,
+        (&message_id, &envelope),
     );
 
     Json(crate::routes::board::board_target::with_notice(
@@ -1140,7 +1291,7 @@ fn record_hive_message_post_success(
     hive: &HiveProfile,
     network_id: &str,
     body: &HiveMessageBody,
-    envelope: &SwarmAgentEnvelope,
+    (message_id, envelope): (&str, &SwarmAgentEnvelope),
 ) {
     let created_at = Utc::now();
     let controller_id = context.public_memory_owner.controller.clone();
@@ -1150,12 +1301,6 @@ fn record_hive_message_post_success(
         .public_identity
         .as_ref()
         .map(|identity| identity.display_name.clone());
-    let message_id = format!(
-        "{}:{}:{}",
-        hive.topic_id,
-        controller_id,
-        created_at.timestamp_millis()
-    );
     let hive_topic_id = hive.topic_id.clone();
     let mut payload = json!({
         "message_id": message_id,
@@ -1180,6 +1325,13 @@ fn record_hive_message_post_success(
         timestamp: Utc::now().timestamp(),
         payload: payload.clone(),
     });
+    // The gateway keeps a public Hive's messages: this node's log names the message only.
+    if public_hive::is_public_route(&hive.feed_key, &hive.scope_hint) {
+        payload
+            .as_object_mut()
+            .expect("message payload")
+            .remove("content");
+    }
     let _ = state.audit_log.append(AuditEntry {
         id: String::new(),
         timestamp: 0,
@@ -1201,7 +1353,7 @@ async fn post_hive_message_to_swarm(
     hive: &HiveProfile,
     network_id: &str,
     body: &HiveMessageBody,
-) -> Result<(SwarmAgentEnvelope, Option<String>), Response> {
+) -> Result<(SwarmAgentEnvelope, Option<String>, String), Response> {
     let route = HiveEnvelopeRoute {
         hive_id: &hive.topic_id,
         network_id,
@@ -1245,7 +1397,7 @@ async fn post_hive_message_to_swarm(
         )
         .await
         .map_err(|error| internal_error(&error))
-        .map(|_| (agent_envelope, notice))
+        .map(|message_id| (agent_envelope, notice, message_id))
 }
 
 async fn require_active_hive_subscription(

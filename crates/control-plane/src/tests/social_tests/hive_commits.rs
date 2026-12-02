@@ -218,16 +218,23 @@ async fn agent_action_commit_routes_registered_hive_topic_reply_with_signed_enve
             .as_str()
             .is_some_and(|value| !value.is_empty())
     );
-    let gateway_plan =
-        crate::gateway_dispatch::plan_stream_event(&event).expect("gateway hive activity plan");
-    assert_eq!(
-        gateway_plan.data_kind,
-        crate::gateway_dispatch::GatewayDataKind::HiveActivity
+    // Public Hive messages are recorded on the gateway by a signed command, never pushed.
+    assert!(crate::gateway_dispatch::plan_stream_event(&event).is_none());
+    let recorded = mission_gateway::mission_gateway(&state)
+        .lock()
+        .await
+        .hive_messages
+        .clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["message_id"], event.payload["message_id"]);
+    assert!(
+        recorded[0]["hive_id"]
+            .as_str()
+            .is_some_and(|hive_id| hive_id.ends_with("@private.hive@group:private-room-1")),
+        "kept under network@feed@scope: {}",
+        recorded[0]["hive_id"]
     );
-    assert_eq!(
-        gateway_plan.scope.topic_id.as_deref(),
-        Some("private.hive@group:private-room-1")
-    );
+    assert_eq!(recorded[0]["content"], "signed hive reply");
 }
 
 #[tokio::test]

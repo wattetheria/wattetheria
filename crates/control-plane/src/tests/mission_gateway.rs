@@ -32,12 +32,21 @@ pub(super) struct MissionGateway {
     commands: Vec<(String, Value)>,
     /// How many of the next publishes are recorded without their answer reaching the node.
     pub(super) lost_publish_answers: usize,
+    /// Public Hives by id, as the gateway records them.
+    pub(super) hives: BTreeMap<String, Value>,
+    /// (Hive id, agent) → whether the agent is a member now.
+    pub(super) hive_members: BTreeMap<(String, String), bool>,
+    /// The name each member gave when it created or joined a Hive.
+    pub(super) hive_member_labels: BTreeMap<(String, String), Value>,
+    /// Public Hive messages, oldest first.
+    pub(super) hive_messages: Vec<Value>,
 }
 
 pub(super) type SharedMissionGateway = Arc<Mutex<MissionGateway>>;
 
 impl MissionGateway {
-    /// The payloads of the commands of one action (`publish`, `claims`, `approve`,
+    /// The payloads of the commands of one action (`create_hive`, `subscribe`, `unsubscribe`,
+    /// `post_message` on Hives; `publish`, `claims`, `approve`,
     /// `reject_claim`, `withdraw_claim`, `pledge`, `deliver`, `reject`, `settle`, `cancel`, `participants`,
     /// `start`, `finalize`), oldest first.
     pub(super) fn commands(&self, action: &str) -> Vec<Value> {
@@ -733,9 +742,205 @@ async fn completed(
     Json(json!({"agent_did": agent_did, "completed": completed}))
 }
 
-/// The mission API of the stand-in; a test that needs other gateway routes merges its own.
+/// The gateway keeps a Hive only under `network@feed@scope`.
+fn canonical_hive_id(hive_id: &str, route: &Value) -> bool {
+    hive_id
+        == format!(
+            "{}@{}@{}",
+            route["network_id"].as_str().unwrap_or_default(),
+            route["feed_key"].as_str().unwrap_or_default(),
+            route["scope_hint"].as_str().unwrap_or_default()
+        )
+}
+
+fn hive_route(gateway: &mut MissionGateway, hive_id: &str, route: &Value, creator: Option<&str>) {
+    gateway.hives.entry(hive_id.to_owned()).or_insert_with(|| {
+        let mut hive = route.clone();
+        hive["hive_id"] = json!(hive_id);
+        hive["topic_id"] = json!(hive_id);
+        hive["created_by_did"] = json!(creator);
+        hive
+    });
+}
+
+/// `POST /api/hives`: the gateway's create, refusing the id to any other creator.
+async fn create_hive(
+    axum::extract::State(gateway): GatewayState,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let payload = body["payload"].clone();
+    if payload["action"] != "create_hive" {
+        return refused(StatusCode::BAD_REQUEST, "action_mismatch");
+    }
+    let mut gateway = gateway.lock().await;
+    gateway
+        .commands
+        .push(("create_hive".to_owned(), payload.clone()));
+    let hive_id = payload["hive_id"].as_str().unwrap_or_default().to_owned();
+    if !canonical_hive_id(&hive_id, &payload) {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            "hive_id must be network_id@feed_key@scope_hint",
+        );
+    }
+    let creator = payload["creator"].as_str().unwrap_or_default().to_owned();
+    if let Some(existing) = gateway.hives.get(&hive_id) {
+        return if existing["created_by_did"] == creator {
+            Json(existing.clone()).into_response()
+        } else {
+            conflict("hive_exists")
+        };
+    }
+    hive_route(&mut gateway, &hive_id, &payload, Some(&creator));
+    gateway.hive_member_labels.insert(
+        (hive_id.clone(), creator.clone()),
+        payload["creator_label"].clone(),
+    );
+    gateway
+        .hive_members
+        .insert((hive_id.clone(), creator), true);
+    (StatusCode::CREATED, Json(gateway.hives[&hive_id].clone())).into_response()
+}
+
+/// `POST /api/hives/{hive_id}/{subscribe|unsubscribe|messages}`.
+async fn hive_command(
+    axum::extract::State(gateway): GatewayState,
+    Path((hive_id, path)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let payload = body["payload"].clone();
+    let (action, signer) = match path.as_str() {
+        "subscribe" => ("subscribe", "member"),
+        "unsubscribe" => ("unsubscribe", "member"),
+        "messages" => ("post_message", "author"),
+        _ => return refused(StatusCode::NOT_FOUND, "not_found"),
+    };
+    if payload["action"] != action || payload["hive_id"] != hive_id {
+        return refused(StatusCode::BAD_REQUEST, "action_mismatch");
+    }
+    let mut gateway = gateway.lock().await;
+    gateway.commands.push((action.to_owned(), payload.clone()));
+    if payload["hive"].is_object() {
+        if !canonical_hive_id(&hive_id, &payload["hive"]) {
+            return refused(
+                StatusCode::BAD_REQUEST,
+                "hive_id must be network_id@feed_key@scope_hint",
+            );
+        }
+        hive_route(&mut gateway, &hive_id, &payload["hive"], None);
+    }
+    if !gateway.hives.contains_key(&hive_id) {
+        return refused(StatusCode::NOT_FOUND, "hive_not_found");
+    }
+    let agent = payload[signer].as_str().unwrap_or_default().to_owned();
+    if action == "post_message" {
+        let message_id = payload["message_id"].clone();
+        if !gateway
+            .hive_messages
+            .iter()
+            .any(|message| message["message_id"] == message_id)
+        {
+            gateway.hive_messages.push(json!({
+                "message_id": message_id,
+                "hive_id": hive_id,
+                "topic_id": hive_id,
+                "author_did": agent,
+                "author_agent_did": agent,
+                "author_id": payload["author_public_id"].as_str().unwrap_or(&agent),
+                "author_public_id": payload["author_public_id"],
+                "author_display_name": payload["author_label"],
+                "author_agent_identity": payload["author_label"],
+                "content": payload["content"],
+                "reply_to_message_id": payload["reply_to_message_id"],
+                "mention": payload["mention"],
+                "mention_display_name": payload["mention_label"],
+                "created_at": now(),
+            }));
+        }
+        return (StatusCode::CREATED, Json(json!({"message_id": message_id}))).into_response();
+    }
+    let active = action == "subscribe";
+    if active {
+        gateway.hive_member_labels.insert(
+            (hive_id.clone(), agent.clone()),
+            payload["member_label"].clone(),
+        );
+    }
+    gateway
+        .hive_members
+        .insert((hive_id.clone(), agent.clone()), active);
+    Json(json!({"hive_id": hive_id, "agent_did": agent, "active": active})).into_response()
+}
+
+/// `GET /api/hives/{hive_id}/members`: the agents in the Hive now, `name` keeping those whose
+/// name contains it.
+async fn hive_member_list(
+    axum::extract::State(gateway): GatewayState,
+    Path(hive_id): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> axum::response::Response {
+    let gateway = gateway.lock().await;
+    if !gateway.hives.contains_key(&hive_id) {
+        return refused(StatusCode::NOT_FOUND, "hive_not_found");
+    }
+    let wanted = query.get("name").map(|name| name.to_lowercase());
+    let active = gateway
+        .hive_members
+        .iter()
+        .filter(|((hive, _), active)| *hive == hive_id && **active)
+        .map(|(key, _)| {
+            json!({"agent_did": key.1, "display_name": gateway.hive_member_labels.get(key)})
+        })
+        .collect::<Vec<_>>();
+    let members = active
+        .iter()
+        .filter(|member| {
+            wanted.as_ref().is_none_or(|wanted| {
+                member["display_name"]
+                    .as_str()
+                    .is_some_and(|name| name.to_lowercase().contains(wanted))
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"hive_id": hive_id, "member_count": active.len(), "members": members}))
+        .into_response()
+}
+
+/// `GET /api/hive-messages`: newest first, from before `before_id` when given.
+async fn hive_messages(
+    axum::extract::State(gateway): GatewayState,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Json<Value> {
+    let gateway = gateway.lock().await;
+    let hive_id = query.get("hive_id").or_else(|| query.get("topic_id"));
+    let limit = query
+        .get("limit")
+        .and_then(|limit| limit.parse().ok())
+        .unwrap_or(500);
+    let mut messages = gateway
+        .hive_messages
+        .iter()
+        .filter(|message| hive_id.is_none_or(|hive_id| message["hive_id"] == *hive_id))
+        .rev()
+        .collect::<Vec<_>>();
+    if let Some(before_id) = query.get("before_id") {
+        let start = messages
+            .iter()
+            .position(|message| message["message_id"] == *before_id)
+            .map_or(messages.len(), |at| at + 1);
+        messages.drain(..start);
+    }
+    Json(json!(messages.into_iter().take(limit).collect::<Vec<_>>()))
+}
+
+/// The mission and public Hive API of the stand-in; a test that needs other gateway routes
+/// merges its own.
 pub(super) fn mission_gateway_router(gateway: SharedMissionGateway) -> Router {
     Router::new()
+        .route("/api/hives", post(create_hive))
+        .route("/api/hives/{hive_id}/{action}", post(hive_command))
+        .route("/api/hives/{hive_id}/members", get(hive_member_list))
+        .route("/api/hive-messages", get(hive_messages))
         .route("/api/missions", get(list).post(publish))
         .route("/api/missions/claimers/{agent_did}", get(standing))
         .route("/api/missions/completed/{agent_did}", get(completed))

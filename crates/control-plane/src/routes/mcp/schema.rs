@@ -241,6 +241,7 @@ fn propose_payment_fields() -> Vec<(&'static str, Value)> {
 fn topic_schema(tool: &AgentTool) -> Option<Value> {
     match tool.name {
         "list_hives" => Some(tool_schema(tool, &list_hive_fields(), &[], false)),
+        "list_hive_members" => Some(tool_schema(tool, &list_hive_member_fields(), &[], false)),
         "list_private_hives" => Some(tool_schema(tool, &list_private_hive_fields(), &[], false)),
         "create_hive" => Some(tool_schema(
             tool,
@@ -417,6 +418,16 @@ fn list_hive_fields() -> Vec<(&'static str, Value)> {
             "include_inactive",
             "Whether inactive topics should be included.",
         ),
+    ]
+}
+
+fn list_hive_member_fields() -> Vec<(&'static str, Value)> {
+    vec![
+        string_field(
+            "name",
+            "Only members whose display name contains this text, whatever the letter case.",
+        ),
+        integer_field("limit", "Maximum number of members to return."),
     ]
 }
 

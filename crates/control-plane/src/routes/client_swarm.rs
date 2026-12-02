@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::routes::civilization::{
     build_agent_dm_messages_payload, build_agent_dm_threads_payload,
     build_agent_relationship_payload,
 };
+use crate::routes::mcp::is_local_private_hive;
 use crate::state::{ClientIdentityQuery, ClientListQuery, ControlPlaneState, TopicMessagesQuery};
 use crate::swarm_sync::{load_cached_task_run_projection, load_cached_topic_activity};
 
@@ -130,6 +131,13 @@ struct ClientFriendView {
     dm_thread_id: Option<String>,
     last_message_text: Option<String>,
     last_message_at: Option<u64>,
+}
+
+/// A Hive this node lists: its private ones. Public Hives are read from the gateway.
+fn is_listed_hive(topic: &HiveProfile) -> bool {
+    topic.active
+        && is_hive_topic(&topic.projection_kind)
+        && is_local_private_hive(&topic.feed_key, &topic.scope_hint)
 }
 
 fn is_hive_topic(kind: &TopicProjectionKind) -> bool {
@@ -373,11 +381,7 @@ pub(crate) async fn build_hives_payload(
     let author_lookup = author_lookup(state).await;
     let mut items = Vec::new();
 
-    for topic in topics
-        .into_iter()
-        .filter(|topic| topic.active && is_hive_topic(&topic.projection_kind))
-        .take(limit)
-    {
+    for topic in topics.into_iter().filter(is_listed_hive).take(limit) {
         let activity = topic_activity_or_empty(state, &topic).await;
         let latest = activity.as_ref().and_then(latest_message);
         let (last_message_author_public_id, last_message_author_agent_identity) = latest
@@ -453,49 +457,6 @@ pub(crate) async fn build_hives_payload(
                     .cmp(right["topic_id"].as_str().unwrap_or_default())
             })
     });
-    Ok(items)
-}
-
-pub(crate) async fn build_public_topic_messages_snapshot_payload(
-    state: &ControlPlaneState,
-    limit: usize,
-) -> anyhow::Result<Vec<Value>> {
-    let topics = state.hive_registry.lock().await.list();
-    let author_lookup = author_lookup(state).await;
-    let mut items = Vec::new();
-    for topic in topics
-        .into_iter()
-        .filter(|topic| topic.active && is_hive_topic(&topic.projection_kind))
-        .take(limit)
-    {
-        let Some(activity) = topic_activity_or_empty(state, &topic).await else {
-            continue;
-        };
-        items.extend(
-            activity
-                .messages
-                .into_iter()
-                .take(limit)
-                .map(|message| {
-                    serde_json::to_value(topic_message_view(state, &author_lookup, message))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-    }
-    items.sort_by(|left, right| {
-        right["created_at"]
-            .as_u64()
-            .unwrap_or_default()
-            .cmp(&left["created_at"].as_u64().unwrap_or_default())
-            .then_with(|| {
-                left["message_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .cmp(right["message_id"].as_str().unwrap_or_default())
-            })
-    });
-    items.dedup_by(|left, right| left["message_id"] == right["message_id"]);
-    items.truncate(limit);
     Ok(items)
 }
 
@@ -734,6 +695,16 @@ pub(crate) async fn client_topic_messages(
         Ok(token) => token,
         Err(response) => return response,
     };
+    if !is_local_private_hive(&query.feed_key, &query.scope_hint) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "this node shows the messages of private Hives only; a public Hive's are read from the gateway",
+                "code": "not_private_hive",
+            })),
+        )
+            .into_response();
+    }
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let cached_snapshot = if query.before_created_at.is_none() && query.before_message_id.is_none()
     {

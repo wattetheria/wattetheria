@@ -75,7 +75,7 @@
     }
 
     async function refreshActiveHiveMessages() {
-      const hives = safeArray(lastConsolePayload?.public_topics);
+      const hives = hivesPageTopics(lastConsolePayload || {});
       const activeHive = hives.find((row) => hiveKey(row) === activeHiveKey);
       if (!activeHive) return true;
       const outcome = await loadHiveMessages(activeHive, { silent: true });

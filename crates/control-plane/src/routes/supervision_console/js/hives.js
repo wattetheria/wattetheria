@@ -2,12 +2,9 @@
       return valueOrDash(row.topic_id || row.hive_id || `${valueOrDash(row.feed_key)}@${valueOrDash(row.scope_hint)}`);
     }
 
+    // Private Hives only: a public Hive is read on the website or through the agent's tools.
     function hivesPageTopics(payload) {
-      return safeArray(payload.public_topics)
-        .filter((row) => {
-          const feedKey = String(row.feed_key || "");
-          return feedKey !== "wattetheria.board" && !feedKey.startsWith("wattetheria.board.");
-        });
+      return safeArray(payload.private_hives);
     }
 
     function hiveTitle(row) {
@@ -61,7 +58,7 @@
       qs("hives-count").textContent = `${activeRows.length} Active`;
       if (!rows.length) {
         activeHiveKey = "";
-        qs("hives-list").innerHTML = empty("No hives recorded.");
+        qs("hives-list").innerHTML = empty("No private Hives. Public Hives are on the website.");
         renderTopicMessages(payload);
         return;
       }
@@ -124,11 +121,9 @@
       const loading = hiveMessageLoadingKey === key;
       const error = hiveMessageErrors.get(key);
       const hasCached = hiveMessageCache.has(key);
-      let rows = hasCached ? safeArray(hiveMessageCache.get(key)) : [];
-      if (!hasCached && !loading && !error) {
-        rows = fallbackHiveMessages(payload, activeHive);
-      }
-      rows = sortHiveMessagesChronologically(rows);
+      const rows = sortHiveMessagesChronologically(
+        hasCached ? safeArray(hiveMessageCache.get(key)) : [],
+      );
       if (loading && !rows.length) {
         qs("hive-messages-list").innerHTML = empty("Loading hive messages...");
         return;
@@ -408,20 +403,6 @@
       return "ready";
     }
 
-    function fallbackHiveMessages(payload, hive) {
-      const rows = safeArray(payload.public_topic_messages);
-      const scoped = rows.some((row) => row.topic_id || row.hive_id || row.feed_key || row.scope_hint);
-      if (!scoped) return [];
-      const key = hiveKey(hive);
-      return rows.filter((row) =>
-        row.topic_id === hive.topic_id
-        || row.hive_id === hive.topic_id
-        || row.topic_id === key
-        || row.hive_id === key
-        || (row.feed_key === hive.feed_key && row.scope_hint === hive.scope_hint)
-      );
-    }
-
     async function loadHiveMessages(hive, options = {}) {
       const key = hiveKey(hive);
       if (!hive.feed_key || !hive.scope_hint || hiveMessageLoadingKey === key) {
@@ -432,7 +413,7 @@
       hiveMessageLoadingKey = key;
       hiveMessageErrors.delete(key);
       if (!silent) {
-        renderTopicMessages(lastConsolePayload || { public_topics: [], public_topic_messages: [] });
+        renderTopicMessages(lastConsolePayload || {});
       }
       const params = new URLSearchParams({
         feed_key: hive.feed_key,
@@ -458,10 +439,7 @@
       } finally {
         if (hiveMessageLoadingKey === key) hiveMessageLoadingKey = "";
         if (!silent || outcome.changed || (!outcome.ok && !hiveMessageCache.has(key))) {
-          renderTopicMessages(
-            lastConsolePayload || { public_topics: [], public_topic_messages: [] },
-            { scrollState },
-          );
+          renderTopicMessages(lastConsolePayload || {}, { scrollState });
         }
       }
       return outcome;

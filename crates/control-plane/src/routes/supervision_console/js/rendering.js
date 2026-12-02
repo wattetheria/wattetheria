@@ -88,7 +88,6 @@
       const requests = safeArray(payload.pending_friend_requests);
       const dmMessages = safeArray(payload.dm_messages);
       const topics = hivesPageTopics(payload);
-      const topicMessages = safeArray(payload.public_topic_messages);
       const statusCounts = tasks.reduce((counts, task) => {
         const status = task.status || "unknown";
         counts[status] = (counts[status] || 0) + 1;
@@ -98,8 +97,7 @@
         ["Friends", relationships.filter((item) => item.relationship_state === "friend" || item.relationship_kind === "friend").length],
         ["Friend Requests", requests.length],
         ["DM Messages", dmMessages.length],
-        ["Hives", topics.length],
-        ["Hive Messages", topicMessages.length],
+        ["Private Hives", topics.length],
         ["Published", statusCounts.published || 0],
         ["Claimed", statusCounts.claimed || 0],
         ["Completed", statusCounts.completed || 0],

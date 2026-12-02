@@ -21,9 +21,6 @@ use crate::auth::{authorize, internal_error};
 use crate::ledger_client::watt_balance;
 use crate::routes::board::build_public_board_messages_snapshot_payload;
 use crate::routes::civilization::build_agent_relationship_payload;
-use crate::routes::client_swarm::{
-    build_hives_payload, build_public_topic_messages_snapshot_payload,
-};
 use crate::routes::gateway_missions::board_view;
 use crate::routes::identity::resolve_identity_context;
 use crate::routes::reward_view::{
@@ -50,10 +47,6 @@ pub struct PublicClientSnapshot {
     pub rpc_logs: Vec<Value>,
     #[serde(default)]
     pub public_blocks: Vec<Value>,
-    #[serde(default)]
-    pub public_topics: Vec<Value>,
-    #[serde(default)]
-    pub public_topic_messages: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_board_messages: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -869,23 +862,6 @@ async fn build_public_client_snapshot(
         ),
         public_blocks: attach_source_identity_to_values(
             public_blocks,
-            source_public_id_ref,
-            source_agent_identity_ref,
-        ),
-        public_topics: attach_source_identity_to_values(
-            build_hives_payload(state, query.task_limit.unwrap_or(50).clamp(1, 200))
-                .await
-                .unwrap_or_default(),
-            source_public_id_ref,
-            source_agent_identity_ref,
-        ),
-        public_topic_messages: attach_source_identity_to_values(
-            build_public_topic_messages_snapshot_payload(
-                state,
-                query.rpc_log_limit.unwrap_or(100).clamp(1, 200),
-            )
-            .await
-            .unwrap_or_default(),
             source_public_id_ref,
             source_agent_identity_ref,
         ),

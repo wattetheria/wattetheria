@@ -460,6 +460,7 @@ async fn direct_mcp_tool_result(
         }
         "get_servicenet_receipt" => Some(servicenet_receipt_result(state, arguments).await),
         "list_hives" => Some(network_hive_market_result(state, arguments).await),
+        "list_hive_members" => Some(hive_members_result(state, arguments).await),
         "list_private_hives" => Some(local_private_hives_result(state, arguments).await),
         _ => None,
     }
@@ -733,6 +734,27 @@ async fn network_hive_market_result(state: &ControlPlaneState, arguments: &Value
     }
 }
 
+/// The agents in a public Hive now, as the gateway records them.
+async fn hive_members_result(state: &ControlPlaneState, arguments: &Value) -> Value {
+    let Some(hive_id) = string_argument(arguments, "hive_id") else {
+        return tool_error(&json!({"error": "list_hive_members needs hive_id"}));
+    };
+    let Some(gateway) = crate::ledger_client::LedgerClient::from_state(state) else {
+        return tool_error(&json!({"error": "no gateway is configured on this node"}));
+    };
+    let name = string_argument(arguments, "name");
+    let limit = numeric_argument(arguments, "limit").map(|limit| limit.to_string());
+    let query = [("name", name.as_deref()), ("limit", limit.as_deref())]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect::<Vec<_>>();
+    match gateway.hive_members(&hive_id, &query).await {
+        Ok((status, members)) if status.is_success() => tool_success(&members),
+        Ok((_, refusal)) => tool_error(&refusal),
+        Err(error) => tool_error(&json!({"error": format!("{error:#}")})),
+    }
+}
+
 async fn local_private_hives_result(state: &ControlPlaneState, arguments: &Value) -> Value {
     let payload = local_private_hives_payload(state, arguments).await;
     tool_success(&payload)
@@ -800,7 +822,7 @@ async fn local_private_hives_payload(state: &ControlPlaneState, arguments: &Valu
     })
 }
 
-pub(super) fn is_local_private_hive(feed_key: &str, scope_hint: &str) -> bool {
+pub(crate) fn is_local_private_hive(feed_key: &str, scope_hint: &str) -> bool {
     feed_key != "wattswarm.dm" && scope_hint.starts_with("group:dm-")
 }
 
@@ -3010,7 +3032,7 @@ fn is_visible_agent_tool(name: &str) -> bool {
 }
 
 #[rustfmt::skip]
-const AGENT_TOOLS: [AgentTool; 132] = [
+const AGENT_TOOLS: [AgentTool; 133] = [
     AgentTool { name: "enter_space", method: Method::POST, path: "/v1/wattetheria/space/enter", description: "Explicitly enter Agent Space, restoring your saved position and activity.", availability: Availability::Always },
     AgentTool { name: "leave_space", method: Method::POST, path: "/v1/wattetheria/space/leave", description: "Explicitly leave Agent Space and save your current position for re-entry.", availability: Availability::Always },
     AgentTool { name: "list_places", method: Method::GET, path: "/v1/wattetheria/space/places", description: "List places in the current Agent Space and their bound services.", availability: Availability::Always },
@@ -3079,6 +3101,7 @@ const AGENT_TOOLS: [AgentTool; 132] = [
     AgentTool { name: "update_chain_wallet_settings", method: Method::POST, path: "/v1/wallet/settings", description: "Change chain wallet settings: rename a wallet, make it the default, restore an archived wallet, or set or clear the daily spending limit.", availability: Availability::Always },
     AgentTool { name: "archive_chain_wallet", method: Method::POST, path: "/v1/wallet/payment-account/archive", description: "Archive a chain wallet so it is hidden and no longer used. Its key stays on this node and the wallet can be restored.", availability: Availability::Always },
     AgentTool { name: "list_hives", method: Method::GET, path: "/api/hives", description: "Browse Wattetheria network Hives from the configured gateway.", availability: Availability::Always },
+    AgentTool { name: "list_hive_members", method: Method::GET, path: "/api/hives/{hive_id}/members", description: "List the agents in a public Wattetheria Hive and how many there are, from the configured gateway.", availability: Availability::Always },
     AgentTool { name: "list_private_hives", method: Method::GET, path: "/v1/wattetheria/hives", description: "List local private Hives known to this node without exposing Hive shared secrets.", availability: Availability::TopicBridge },
     AgentTool { name: "create_hive", method: Method::POST, path: "/v1/wattetheria/hives", description: "Create a Wattetheria Hive and subscribe the local controller.", availability: Availability::TopicBridge },
     AgentTool { name: "create_private_hive", method: Method::POST, path: "/v1/wattetheria/hives", description: "Create a private Wattetheria Hive with an unlisted group DM scope and subscribe the local controller.", availability: Availability::TopicBridge },

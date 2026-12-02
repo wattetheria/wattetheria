@@ -15,6 +15,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "update_chain_wallet_settings",
     "archive_chain_wallet",
     "list_hives",
+    "list_hive_members",
     "list_private_hives",
     "create_hive",
     "create_private_hive",

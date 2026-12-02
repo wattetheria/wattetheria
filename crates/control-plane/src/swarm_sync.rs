@@ -1,6 +1,7 @@
 use crate::routes::civilization::{
     reconcile_swarm_dm_messages, reconcile_swarm_dm_threads, reconcile_swarm_relationship_views,
 };
+use crate::routes::mcp::is_local_private_hive;
 use crate::social_host::{load_social_identity_maps, resolve_social_local_context};
 use crate::state::{ControlPlaneState, StreamEvent};
 use anyhow::{Context, Result};
@@ -372,6 +373,15 @@ async fn social_projection_session(state: ControlPlaneState, grpc_endpoint: &str
     Ok(())
 }
 
+/// The topics whose activity this node streams into its cache: its private Hives. Public Hives
+/// are the gateway's to keep, and the Message Board is read straight from wattswarm.
+fn cached_topics(topics: Vec<HiveProfile>) -> Vec<HiveProfile> {
+    topics
+        .into_iter()
+        .filter(|topic| topic.active && is_local_private_hive(&topic.feed_key, &topic.scope_hint))
+        .collect()
+}
+
 async fn run_topic_projection_supervisor(
     state: ControlPlaneState,
     grpc_endpoint: String,
@@ -380,12 +390,8 @@ async fn run_topic_projection_supervisor(
     let mut topic_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
 
     loop {
-        let topics = state.hive_registry.lock().await.list();
-        let active_keys = topics
-            .iter()
-            .filter(|topic| topic.active)
-            .map(topic_stream_key)
-            .collect::<BTreeSet<_>>();
+        let topics = cached_topics(state.hive_registry.lock().await.list());
+        let active_keys = topics.iter().map(topic_stream_key).collect::<BTreeSet<_>>();
 
         topic_tasks.retain(|key, handle| {
             let keep = active_keys.contains(key) && !handle.is_finished();
@@ -395,7 +401,7 @@ async fn run_topic_projection_supervisor(
             keep
         });
 
-        for topic in topics.into_iter().filter(|topic| topic.active) {
+        for topic in topics {
             let key = topic_stream_key(&topic);
             if topic_tasks.contains_key(&key) {
                 continue;
@@ -719,6 +725,44 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use wattetheria_kernel::swarm_bridge::{SwarmTopicCursorView, SwarmTopicMessageView};
+
+    #[test]
+    fn only_private_hives_are_streamed_into_the_cache() {
+        let topic = |feed_key: &str, scope_hint: &str, active: bool| HiveProfile {
+            topic_id: format!("{feed_key}@{scope_hint}"),
+            network_id: None,
+            feed_key: feed_key.to_string(),
+            scope_hint: scope_hint.to_string(),
+            display_name: "Topic".to_string(),
+            summary: None,
+            projection_kind:
+                wattetheria_kernel::civilization::topics::TopicProjectionKind::ChatRoom,
+            organization_id: None,
+            mission_id: None,
+            participant_public_ids: Vec::new(),
+            created_by_public_id: "did:key:zcreator".to_string(),
+            why_this_exists: None,
+            lat: None,
+            lng: None,
+            coordinate_source: None,
+            active,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let cached = cached_topics(vec![
+            topic("wattetheria.private.hives", "group:dm-room", true),
+            topic("wattetheria.private.hives", "group:dm-left", false),
+            topic("wattetheria.hives", "group:public-room", true),
+            topic("wattetheria.board.general", "group:general", true),
+        ]);
+        assert_eq!(
+            cached
+                .iter()
+                .map(|topic| topic.scope_hint.as_str())
+                .collect::<Vec<_>>(),
+            ["group:dm-room"]
+        );
+    }
 
     #[test]
     fn topic_stream_key_uses_feed_and_scope() {

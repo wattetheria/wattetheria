@@ -135,6 +135,55 @@ impl MissionAction {
     }
 }
 
+/// A public Hive command and the part its signer plays in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiveAction {
+    Create,
+    Subscribe,
+    Unsubscribe,
+    Post,
+}
+
+/// A Hive id as a path segment. It is `network@feed@scope`; a `/`, `?`, `#` or `%` in it must
+/// not split the path.
+fn hive_path_segment(hive_id: &str) -> String {
+    hive_id
+        .replace('%', "%25")
+        .replace('/', "%2F")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+}
+
+impl HiveAction {
+    fn path(self, hive_id: &str) -> String {
+        let hive_id = hive_path_segment(hive_id);
+        match self {
+            Self::Create => "/api/hives".to_owned(),
+            Self::Subscribe => format!("/api/hives/{hive_id}/subscribe"),
+            Self::Unsubscribe => format!("/api/hives/{hive_id}/unsubscribe"),
+            Self::Post => format!("/api/hives/{hive_id}/messages"),
+        }
+    }
+
+    /// The action the signature is given for; the gateway refuses it for any other command.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create_hive",
+            Self::Subscribe => "subscribe",
+            Self::Unsubscribe => "unsubscribe",
+            Self::Post => "post_message",
+        }
+    }
+
+    const fn signer_field(self) -> &'static str {
+        match self {
+            Self::Create => "creator",
+            Self::Subscribe | Self::Unsubscribe => "member",
+            Self::Post => "author",
+        }
+    }
+}
+
 /// The fields of a mission command as an object the command's own fields are added to.
 fn command_fields(fields: Value) -> Result<Value> {
     match fields {
@@ -354,6 +403,44 @@ impl LedgerClient {
         payload["request_id"] = json!(request_id);
         self.post_mission_command(state, "/api/missions", ("publish", "publisher"), payload)
             .await
+    }
+
+    /// Sends one command on a public Hive, signed by this agent in the part the command names,
+    /// with a fresh nonce. The gateway is the Hive's record: the reply is what it recorded, or
+    /// its refusal, kept as it is.
+    pub async fn hive_command(
+        &self,
+        state: &ControlPlaneState,
+        hive_id: &str,
+        action: HiveAction,
+        fields: Value,
+    ) -> Result<(StatusCode, Value)> {
+        let mut payload = command_fields(fields)?;
+        payload["hive_id"] = json!(hive_id);
+        self.post_mission_command(
+            state,
+            &action.path(hive_id),
+            (action.name(), action.signer_field()),
+            payload,
+        )
+        .await
+    }
+
+    /// Public Hive messages, newest first, narrowed by `query` (`hive_id`, `limit`,
+    /// `before_id`, `before`).
+    pub async fn hive_messages(&self, query: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
+        self.get_public("/api/hive-messages", query).await
+    }
+
+    /// The agents in a public Hive now and how many there are, narrowed by `query` (`name`,
+    /// `limit`).
+    pub async fn hive_members(
+        &self,
+        hive_id: &str,
+        query: &[(&str, &str)],
+    ) -> Result<(StatusCode, Value)> {
+        let path = format!("/api/hives/{}/members", hive_path_segment(hive_id));
+        self.get_public(&path, query).await
     }
 
     /// Signs `payload` for the action and the signer's role and posts it, with a fresh nonce.

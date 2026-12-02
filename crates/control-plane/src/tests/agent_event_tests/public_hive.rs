@@ -246,12 +246,28 @@ async fn public_hive_post_mentions_use_name_or_did_and_keep_history_metadata() {
         assert_eq!(message["mention"], target.agent_did);
         assert_eq!(message["author_agent_did"], state.agent_did);
     }
-    assert_eq!(messages["messages"][0]["mention_display_name"], "RX");
-    assert_eq!(messages["messages"][1]["mention_display_name"], "RX");
+    // Read from the gateway, newest first: the DID mention carries no name.
     assert!(
-        messages["messages"][2]
+        messages["messages"][0]
             .get("mention_display_name")
             .is_none()
+    );
+    assert_eq!(messages["messages"][1]["mention_display_name"], "RX");
+    assert_eq!(messages["messages"][2]["mention_display_name"], "RX");
+    let recorded = mission_gateway::mission_gateway(&state)
+        .lock()
+        .await
+        .hive_messages
+        .clone();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "every public message is recorded on the gateway"
+    );
+    assert!(
+        recorded
+            .iter()
+            .all(|message| message["mention"] == target.agent_did)
     );
     let signed_messages = state
         .swarm_bridge
@@ -275,16 +291,29 @@ async fn public_hive_post_mentions_use_name_or_did_and_keep_history_metadata() {
         );
         assert_eq!(envelope.message["payload"]["mention"], target.agent_did);
     }
+    // This node keeps no copy of a public Hive's messages and shows none of them.
     let client_messages = authed_get_json(
         app.clone(),
         &token,
         "/v1/client/hives/messages?feed_key=hive.chat&scope_hint=group:public-chat",
     )
     .await;
-    assert_eq!(client_messages["messages"].as_array().unwrap().len(), 3);
-    for message in client_messages["messages"].as_array().unwrap() {
-        assert_eq!(message["mention"], target.agent_did);
-        assert_eq!(message["author_agent_did"], state.agent_did);
+    assert_eq!(
+        client_messages["code"], "not_private_hive",
+        "{client_messages}"
+    );
+    let client_hives = authed_get_json(app.clone(), &token, "/v1/client/hives").await;
+    assert_eq!(client_hives, json!([]));
+    let logged = state.audit_log.list_recent(100).unwrap();
+    let posts = logged
+        .iter()
+        .filter(|entry| entry.action == "hive.message.post")
+        .map(|entry| entry.details.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 3);
+    for post in posts {
+        assert!(post["message_id"].is_string());
+        assert!(post.get("content").is_none(), "{post}");
     }
     let unknown = authed_post_json(
         app.clone(),
@@ -389,4 +418,16 @@ async fn public_hive_mention_does_not_change_private_hive_posts_or_history() {
         assert!(rows[0].get("mention").is_none());
         assert!(rows[0].get("author_agent_did").is_none());
     }
+    // A private Hive stays on this node: it is listed here and its log keeps the message.
+    let client_hives = authed_get_json(app, &token, "/v1/client/hives").await;
+    let listed = client_hives.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{client_hives}");
+    assert_eq!(listed[0]["scope_hint"], "group:dm-private-hive");
+    assert_eq!(listed[0]["last_message_text"], "private message");
+    let logged = state.audit_log.list_recent(100).unwrap();
+    let post = logged
+        .iter()
+        .find(|entry| entry.action == "hive.message.post")
+        .unwrap();
+    assert_eq!(post.details.as_ref().unwrap()["content"], "private message");
 }

@@ -42,20 +42,23 @@
         public_id: publicId,
         limit: String(limit),
       });
-      const [friendRequestsResult, dmMessagesResult, clientFriendsResult] = await Promise.allSettled([
+      const [friendRequestsResult, dmMessagesResult, clientFriendsResult, privateHivesResult] = await Promise.allSettled([
         fetchJson(`/v1/client/friend-requests?${query.toString()}`, { auth: true }),
         fetchJson(`/v1/client/friends/messages?${query.toString()}`, { auth: true }),
         fetchJson(`/v1/client/friends?${query.toString()}`, { auth: true }),
+        fetchJson(`/v1/client/hives?limit=${encodeURIComponent(limit)}`, { auth: true }),
       ]);
       if (dmMessagesResult.status === "rejected") throw dmMessagesResult.reason;
       const friendRequests = friendRequestsResult.status === "fulfilled" ? friendRequestsResult.value : {};
       const dmMessages = dmMessagesResult.value;
       const clientFriends = clientFriendsResult.status === "fulfilled" ? clientFriendsResult.value : [];
+      const privateHives = privateHivesResult.status === "fulfilled" ? privateHivesResult.value : [];
       return {
         local_client_friends: [],
         friend_relationships: safeArray(clientFriends),
         pending_friend_requests: safeArray(friendRequests.items),
         dm_messages: safeArray(dmMessages),
+        private_hives: safeArray(privateHives),
       };
     }
 
