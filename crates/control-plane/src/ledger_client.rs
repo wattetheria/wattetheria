@@ -426,6 +426,12 @@ impl LedgerClient {
         .await
     }
 
+    /// The public Hives the gateway records, narrowed by `query` (`hive_id`, or `name` for the
+    /// one Hive carrying that name).
+    pub async fn hives(&self, query: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
+        self.get_public("/api/hives", query).await
+    }
+
     /// Public Hive messages, newest first, narrowed by `query` (`hive_id`, `limit`,
     /// `before_id`, `before`).
     pub async fn hive_messages(&self, query: &[(&str, &str)]) -> Result<(StatusCode, Value)> {

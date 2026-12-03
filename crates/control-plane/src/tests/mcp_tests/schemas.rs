@@ -368,7 +368,19 @@ async fn mcp_tools_list_surfaces_precise_input_schemas_for_agent_tools() {
     let subscribe_hive = find_tool(tools, "subscribe_hive");
     assert_schema_omits(subscribe_hive, &["public_id"]);
     let unsubscribe_hive = find_tool(tools, "unsubscribe_hive");
-    assert_schema_requires(unsubscribe_hive, &["hive_id"]);
+    // A Hive tool takes the Hive's name, or its id: neither is required on its own.
+    for tool in [post_hive_message, subscribe_hive, unsubscribe_hive] {
+        let schema = &tool["inputSchema"];
+        assert!(schema["properties"]["hive_name"].is_object());
+        assert!(schema["properties"]["hive_id"].is_object());
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("hive_id"))
+        );
+    }
+    assert_schema_requires(post_hive_message, &["content"]);
     assert_schema_omits(unsubscribe_hive, &["public_id", "active"]);
     let invite_private_hive_participant = find_tool(tools, "invite_private_hive_participant");
     assert_schema_requires(

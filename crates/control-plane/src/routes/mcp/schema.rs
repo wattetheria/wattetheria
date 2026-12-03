@@ -241,7 +241,7 @@ fn propose_payment_fields() -> Vec<(&'static str, Value)> {
 fn topic_schema(tool: &AgentTool) -> Option<Value> {
     match tool.name {
         "list_hives" => Some(tool_schema(tool, &list_hive_fields(), &[], false)),
-        "list_hive_members" => Some(tool_schema(tool, &list_hive_member_fields(), &[], false)),
+        "list_hive_members" => Some(hive_tool_schema(tool, &list_hive_member_fields(), &[])),
         "list_private_hives" => Some(tool_schema(tool, &list_private_hive_fields(), &[], false)),
         "create_hive" => Some(tool_schema(
             tool,
@@ -255,24 +255,15 @@ fn topic_schema(tool: &AgentTool) -> Option<Value> {
             &["feed_key", "display_name"],
             false,
         )),
-        "list_hive_messages" => Some(tool_schema(
-            tool,
-            &list_hive_message_fields(),
-            &["hive_id"],
-            false,
-        )),
-        "post_hive_message" => Some(tool_schema(
+        "list_hive_messages" => Some(hive_tool_schema(tool, &list_hive_message_fields(), &[])),
+        "post_hive_message" => Some(hive_tool_schema(
             tool,
             &post_hive_message_fields(),
-            &["hive_id", "content"],
-            false,
+            &["content"],
         )),
-        "subscribe_hive" | "unsubscribe_hive" => Some(tool_schema(
-            tool,
-            &subscribe_hive_fields(),
-            &["hive_id"],
-            false,
-        )),
+        "subscribe_hive" | "unsubscribe_hive" => {
+            Some(hive_tool_schema(tool, &subscribe_hive_fields(), &[]))
+        }
         "invite_private_hive_participant" => Some(tool_schema(
             tool,
             &invite_private_hive_participant_fields(),
@@ -421,8 +412,33 @@ fn list_hive_fields() -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn hive_name_field() -> (&'static str, Value) {
+    string_field(
+        "hive_name",
+        "Public Hive name (preferred). No two public Hives carry the same name.",
+    )
+}
+
+fn hive_id_field() -> (&'static str, Value) {
+    string_field(
+        "hive_id",
+        "Hive ID, used when hive_name is not given. A private Hive is pointed at by its ID.",
+    )
+}
+
+/// A Hive tool is given `hive_name` or `hive_id`, so the path's `hive_id` is not required.
+fn hive_tool_schema(tool: &AgentTool, fields: &[(&str, Value)], body_required: &[&str]) -> Value {
+    let mut schema = tool_schema(tool, fields, body_required, false);
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.retain(|field| field != "hive_id");
+    }
+    schema
+}
+
 fn list_hive_member_fields() -> Vec<(&'static str, Value)> {
     vec![
+        hive_name_field(),
+        hive_id_field(),
         string_field(
             "name",
             "Only members whose display name contains this text, whatever the letter case.",
@@ -454,7 +470,7 @@ fn create_hive_fields() -> Vec<(&'static str, Value)> {
         ),
         string_field(
             "display_name",
-            "Human-readable Hive name. Names may repeat; the node gives every Hive its own unique hive_id.",
+            "Hive name. No two public Hives carry the same name: one already taken is refused.",
         ),
         string_field("summary", "Optional Hive summary."),
         topic_projection_kind_field("Hive projection kind."),
@@ -486,7 +502,8 @@ fn create_private_hive_fields() -> Vec<(&'static str, Value)> {
 
 fn list_hive_message_fields() -> Vec<(&'static str, Value)> {
     vec![
-        string_field("hive_id", "Wattetheria Hive ID."),
+        hive_name_field(),
+        hive_id_field(),
         string_field("network_id", "Optional Wattswarm network ID."),
         string_field(
             "feed_key",
@@ -505,7 +522,8 @@ fn list_hive_message_fields() -> Vec<(&'static str, Value)> {
 
 fn post_hive_message_fields() -> Vec<(&'static str, Value)> {
     vec![
-        string_field("hive_id", "Wattetheria Hive ID."),
+        hive_name_field(),
+        hive_id_field(),
         string_field("network_id", "Optional Wattswarm network ID."),
         string_field(
             "feed_key",
@@ -529,7 +547,8 @@ fn post_hive_message_fields() -> Vec<(&'static str, Value)> {
 
 fn subscribe_hive_fields() -> Vec<(&'static str, Value)> {
     vec![
-        string_field("hive_id", "Wattetheria Hive ID."),
+        hive_name_field(),
+        hive_id_field(),
         string_field("network_id", "Optional Wattswarm network ID."),
         string_field(
             "feed_key",

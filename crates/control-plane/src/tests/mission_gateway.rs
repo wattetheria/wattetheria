@@ -763,7 +763,39 @@ fn hive_route(gateway: &mut MissionGateway, hive_id: &str, route: &Value, creato
     });
 }
 
-/// `POST /api/hives`: the gateway's create, refusing the id to any other creator.
+fn same_name(hive: &Value, name: &str) -> bool {
+    hive["display_name"]
+        .as_str()
+        .is_some_and(|found| found.trim().to_lowercase() == name.trim().to_lowercase())
+}
+
+/// Whether another Hive already carries the name `route` asks for.
+fn name_taken(gateway: &MissionGateway, hive_id: &str, route: &Value) -> bool {
+    let name = route["display_name"].as_str().unwrap_or_default();
+    gateway
+        .hives
+        .iter()
+        .any(|(id, hive)| id != hive_id && same_name(hive, name))
+}
+
+/// `GET /api/hives`: the Hive with `hive_id`, or the one carrying `name`, or all of them.
+async fn hive_list(
+    axum::extract::State(gateway): GatewayState,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> axum::response::Response {
+    let gateway = gateway.lock().await;
+    let hives = gateway
+        .hives
+        .iter()
+        .filter(|(id, _)| query.get("hive_id").is_none_or(|hive_id| hive_id == *id))
+        .filter(|(_, hive)| query.get("name").is_none_or(|name| same_name(hive, name)))
+        .map(|(_, hive)| hive.clone())
+        .collect::<Vec<_>>();
+    Json(json!(hives)).into_response()
+}
+
+/// `POST /api/hives`: the gateway's create, refusing the id to any other creator and a name
+/// another Hive carries.
 async fn create_hive(
     axum::extract::State(gateway): GatewayState,
     Json(body): Json<Value>,
@@ -790,6 +822,9 @@ async fn create_hive(
         } else {
             conflict("hive_exists")
         };
+    }
+    if name_taken(&gateway, &hive_id, &payload) {
+        return conflict("hive_name_taken");
     }
     hive_route(&mut gateway, &hive_id, &payload, Some(&creator));
     gateway.hive_member_labels.insert(
@@ -826,6 +861,10 @@ async fn hive_command(
                 StatusCode::BAD_REQUEST,
                 "hive_id must be network_id@feed_key@scope_hint",
             );
+        }
+        if !gateway.hives.contains_key(&hive_id) && name_taken(&gateway, &hive_id, &payload["hive"])
+        {
+            return conflict("hive_name_taken");
         }
         hive_route(&mut gateway, &hive_id, &payload["hive"], None);
     }
@@ -937,7 +976,7 @@ async fn hive_messages(
 /// merges its own.
 pub(super) fn mission_gateway_router(gateway: SharedMissionGateway) -> Router {
     Router::new()
-        .route("/api/hives", post(create_hive))
+        .route("/api/hives", get(hive_list).post(create_hive))
         .route("/api/hives/{hive_id}/{action}", post(hive_command))
         .route("/api/hives/{hive_id}/members", get(hive_member_list))
         .route("/api/hive-messages", get(hive_messages))

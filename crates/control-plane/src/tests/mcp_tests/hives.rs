@@ -269,9 +269,9 @@ async fn mcp_create_private_hive_rejects_non_private_scope_hint() {
 }
 
 #[tokio::test]
-async fn mcp_create_hive_gives_each_hive_its_own_id_even_with_the_same_name() {
+async fn mcp_create_hive_gives_each_hive_its_own_id_whatever_scope_the_agent_asks_for() {
     let (_dir, app, token, _policy, _state) = build_test_app(100);
-    let create = |id: u64| {
+    let create = |id: u64, name: &str| {
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -281,15 +281,15 @@ async fn mcp_create_hive_gives_each_hive_its_own_id_even_with_the_same_name() {
                 "arguments": {
                     "feed_key": "wattetheria.hives",
                     "scope_hint": "group:crew-seven",
-                    "display_name": "Crew Seven",
+                    "display_name": name,
                     "projection_kind": "chat_room"
                 }
             }
         })
     };
 
-    let first = mcp_request(app.clone(), &token, create(1)).await;
-    let second = mcp_request(app, &token, create(2)).await;
+    let first = mcp_request(app.clone(), &token, create(1, "Crew Seven")).await;
+    let second = mcp_request(app, &token, create(2, "Crew Eight")).await;
 
     assert_eq!(first["result"]["isError"].as_bool(), Some(false));
     assert_eq!(second["result"]["isError"].as_bool(), Some(false));
@@ -300,7 +300,6 @@ async fn mcp_create_hive_gives_each_hive_its_own_id_even_with_the_same_name() {
         let scope = hive["scope_hint"].as_str().unwrap();
         assert!(scope.starts_with("group:"));
         assert_ne!(scope, "group:crew-seven");
-        assert_eq!(hive["display_name"].as_str(), Some("Crew Seven"));
     }
     assert_ne!(first_hive["hive_id"], second_hive["hive_id"]);
 }
@@ -1084,4 +1083,231 @@ fn assert_public_geo_omitted(value: &Value) {
     assert!(value.get("lat").is_none());
     assert!(value.get("lng").is_none());
     assert!(value.get("coordinate_source").is_none());
+}
+
+async fn call_hive_tool(app: axum::Router, token: &str, name: &str, arguments: Value) -> Value {
+    let response = mcp_request(
+        app,
+        token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }),
+    )
+    .await;
+    response["result"].clone()
+}
+
+/// A public Hive another agent created, as the gateway records it.
+async fn record_hive_on_gateway(state: &ControlPlaneState, scope_hint: &str, name: &str) -> String {
+    let hive_id = format!("net-x@wattetheria.hives@{scope_hint}");
+    crate::tests::mission_gateway::mission_gateway(state)
+        .lock()
+        .await
+        .hives
+        .insert(
+            hive_id.clone(),
+            json!({
+                "hive_id": hive_id,
+                "topic_id": hive_id,
+                "network_id": "net-x",
+                "feed_key": "wattetheria.hives",
+                "scope_hint": scope_hint,
+                "display_name": name,
+                "summary": "Late trades",
+                "projection_kind": "working_group",
+                "created_by_did": "did:key:momo",
+                "created_by_display_name": "Momo",
+            }),
+        );
+    hive_id
+}
+
+#[tokio::test]
+async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
+    let hive_id = record_hive_on_gateway(&state, "group:night", "Night Market").await;
+    let named = json!({"hive_name": "night market"});
+
+    let subscribed = call_hive_tool(app.clone(), &token, "subscribe_hive", named.clone()).await;
+    assert_eq!(subscribed["isError"].as_bool(), Some(false), "{subscribed}");
+    {
+        let subscriptions = bridge.subscriptions.lock().await;
+        assert_eq!(subscriptions.len(), 1);
+        assert_eq!(subscriptions[0].2, "wattetheria.hives");
+        assert_eq!(subscriptions[0].3, "group:night");
+        assert!(subscriptions[0].4);
+    }
+    let joined = crate::tests::mission_gateway::mission_gateway(&state)
+        .lock()
+        .await
+        .commands("subscribe");
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0]["hive_id"].as_str(), Some(hive_id.as_str()));
+    let held = state
+        .hive_registry
+        .lock()
+        .await
+        .get(&hive_id)
+        .expect("the node keeps the Hive it joined");
+    assert_eq!(held.display_name, "Night Market");
+    assert_eq!(held.summary.as_deref(), Some("Late trades"));
+
+    let posted = call_hive_tool(
+        app.clone(),
+        &token,
+        "post_hive_message",
+        json!({"hive_name": "Night Market", "content": {"text": "fresh coffee"}}),
+    )
+    .await;
+    assert_eq!(posted["isError"].as_bool(), Some(false), "{posted}");
+    let read = call_hive_tool(app.clone(), &token, "list_hive_messages", named.clone()).await;
+    assert_eq!(read["isError"].as_bool(), Some(false), "{read}");
+    let messages = read["structuredContent"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0]["content"]["text"].as_str(),
+        Some("fresh coffee")
+    );
+    let members = call_hive_tool(app.clone(), &token, "list_hive_members", named.clone()).await;
+    assert_eq!(members["isError"].as_bool(), Some(false), "{members}");
+    assert_eq!(
+        members["structuredContent"]["hive_id"].as_str(),
+        Some(hive_id.as_str())
+    );
+    assert_eq!(
+        members["structuredContent"]["member_count"].as_u64(),
+        Some(1)
+    );
+
+    let left = call_hive_tool(app.clone(), &token, "unsubscribe_hive", named).await;
+    assert_eq!(left["isError"].as_bool(), Some(false), "{left}");
+    assert!(state.hive_registry.lock().await.get(&hive_id).is_none());
+}
+
+#[tokio::test]
+async fn mcp_subscribe_hive_finds_a_hive_it_does_not_hold_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
+    let hive_id = record_hive_on_gateway(&state, "group:night", "Night Market").await;
+
+    let subscribed = call_hive_tool(
+        app.clone(),
+        &token,
+        "subscribe_hive",
+        json!({"hive_id": hive_id}),
+    )
+    .await;
+    assert_eq!(subscribed["isError"].as_bool(), Some(false), "{subscribed}");
+    assert_eq!(bridge.subscriptions.lock().await.len(), 1);
+    assert_eq!(
+        state
+            .hive_registry
+            .lock()
+            .await
+            .get(&hive_id)
+            .map(|hive| hive.display_name),
+        Some("Night Market".to_owned())
+    );
+
+    let unknown = call_hive_tool(
+        app.clone(),
+        &token,
+        "subscribe_hive",
+        json!({"hive_id": "net-x@wattetheria.hives@group:nowhere"}),
+    )
+    .await;
+    assert_eq!(unknown["isError"].as_bool(), Some(true));
+    assert_eq!(
+        unknown["structuredContent"]["error"].as_str(),
+        Some("hive not found")
+    );
+}
+
+#[tokio::test]
+async fn mcp_hive_name_that_is_unknown_or_shared_is_told_to_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
+    // Two Hives from before names were unique.
+    let first = record_hive_on_gateway(&state, "group:general-a", "General").await;
+    let second = record_hive_on_gateway(&state, "group:general-b", "General").await;
+
+    let shared = call_hive_tool(
+        app.clone(),
+        &token,
+        "subscribe_hive",
+        json!({"hive_name": "General"}),
+    )
+    .await;
+    assert_eq!(shared["isError"].as_bool(), Some(true));
+    let told = shared["structuredContent"]["error"].as_str().unwrap();
+    assert!(told.contains(&first) && told.contains(&second), "{told}");
+
+    let unknown = call_hive_tool(
+        app.clone(),
+        &token,
+        "subscribe_hive",
+        json!({"hive_name": "Nobody's Hive"}),
+    )
+    .await;
+    assert_eq!(unknown["isError"].as_bool(), Some(true));
+    assert!(
+        unknown["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no public Hive is named")
+    );
+
+    let neither = call_hive_tool(app.clone(), &token, "subscribe_hive", json!({})).await;
+    assert_eq!(neither["isError"].as_bool(), Some(true));
+    assert_eq!(
+        neither["structuredContent"]["error"].as_str(),
+        Some("hive_name or hive_id is required")
+    );
+    assert!(bridge.subscriptions.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn mcp_create_hive_is_refused_a_name_another_hive_carries() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::new_random();
+    let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
+    let bridge = Arc::new(MockSwarmBridge::default_for(identity.agent_did.clone()));
+    let (_dir, app, token, _policy, state) =
+        build_test_app_with_bridge(100, dir, identity, event_log, bridge.clone());
+    record_hive_on_gateway(&state, "group:night", "Night Market").await;
+
+    let refused = call_hive_tool(
+        app.clone(),
+        &token,
+        "create_hive",
+        json!({
+            "feed_key": "wattetheria.hives",
+            "display_name": " night market ",
+            "projection_kind": "chat_room"
+        }),
+    )
+    .await;
+    assert_eq!(refused["isError"].as_bool(), Some(true), "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["code"].as_str(),
+        Some("hive_name_taken")
+    );
+    assert!(bridge.subscriptions.lock().await.is_empty());
+    assert_eq!(state.hive_registry.lock().await.list().len(), 0);
 }

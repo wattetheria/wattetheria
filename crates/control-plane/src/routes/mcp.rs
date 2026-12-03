@@ -736,9 +736,12 @@ async fn network_hive_market_result(state: &ControlPlaneState, arguments: &Value
 
 /// The agents in a public Hive now, as the gateway records them.
 async fn hive_members_result(state: &ControlPlaneState, arguments: &Value) -> Value {
-    let Some(hive_id) = string_argument(arguments, "hive_id") else {
-        return tool_error(&json!({"error": "list_hive_members needs hive_id"}));
+    let mut arguments = arguments.clone();
+    let hive_id = match resolve_hive_argument(state, &mut arguments).await {
+        Ok(hive_id) => hive_id,
+        Err(error) => return tool_error(&json!({"error": error})),
     };
+    let arguments = &arguments;
     let Some(gateway) = crate::ledger_client::LedgerClient::from_state(state) else {
         return tool_error(&json!({"error": "no gateway is configured on this node"}));
     };
@@ -2242,6 +2245,12 @@ async fn tool_arguments_with_resolved_path_vars(
     }
     if matches!(
         tool.name,
+        "subscribe_hive" | "unsubscribe_hive" | "post_hive_message" | "list_hive_messages"
+    ) {
+        resolve_hive_argument(state, &mut arguments).await?;
+    }
+    if matches!(
+        tool.name,
         "get_friend_request" | "accept_friend_request" | "reject_friend_request"
     ) && required_string(&arguments, "request_id").is_none()
     {
@@ -2260,6 +2269,29 @@ async fn tool_arguments_with_resolved_path_vars(
         object.insert("request_id".to_string(), Value::String(request_id));
     }
     Ok(arguments)
+}
+
+/// A Hive tool points at its Hive by `hive_name`, which the gateway turns into the id; a
+/// `hive_id` given is used as it is. Leaves the id in `arguments` and returns it.
+async fn resolve_hive_argument(
+    state: &ControlPlaneState,
+    arguments: &mut Value,
+) -> Result<String, String> {
+    let name = required_string(arguments, "hive_name");
+    let given = required_string(arguments, "hive_id");
+    let Some(object) = arguments.as_object_mut() else {
+        return Err("tool arguments must be a JSON object".to_string());
+    };
+    object.remove("hive_name");
+    let hive_id = match (given, name) {
+        (Some(hive_id), _) => hive_id,
+        (None, Some(name)) => {
+            crate::routes::topics::public_hive::hive_id_for_name(state, &name).await?
+        }
+        (None, None) => return Err("hive_name or hive_id is required".to_string()),
+    };
+    object.insert("hive_id".to_string(), Value::String(hive_id.clone()));
+    Ok(hive_id)
 }
 
 async fn normalize_mcp_payment_target_arguments(
@@ -2704,7 +2736,7 @@ fn normalize_mcp_public_hive_request(body: &mut Value) {
         return;
     };
     object.insert("include_public_geo".to_string(), Value::Bool(true));
-    // The node picks the scope so two agents' Hives never share a hive_id; names may repeat.
+    // The node picks the scope so two agents' Hives never share a hive_id.
     object.insert(
         "scope_hint".to_string(),
         Value::String(format!("group:{}", Uuid::new_v4().simple())),

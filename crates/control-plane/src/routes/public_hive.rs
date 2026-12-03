@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
-use wattetheria_kernel::civilization::topics::HiveProfile;
+use wattetheria_kernel::civilization::topics::{HiveProfile, TopicProjectionKind};
 use wattetheria_kernel::swarm_bridge::{SwarmAgentEnvelope, SwarmTopicMessageView};
 
 use crate::auth::internal_error;
@@ -77,6 +77,10 @@ fn gateway_unavailable(status: StatusCode, error: &str) -> Response {
         .into_response()
 }
 
+fn could_not_ask(error: &anyhow::Error) -> String {
+    format!("the gateway could not be asked ({error:#}); try again")
+}
+
 fn gateway(state: &ControlPlaneState) -> Result<LedgerClient, Response> {
     LedgerClient::from_state(state).ok_or_else(|| {
         gateway_unavailable(
@@ -97,12 +101,7 @@ pub(super) async fn send(
     gateway(state)?
         .hive_command(state, hive_id, action, fields)
         .await
-        .map_err(|error| {
-            gateway_unavailable(
-                StatusCode::BAD_GATEWAY,
-                &format!("the gateway could not be asked ({error:#}); try again"),
-            )
-        })
+        .map_err(|error| gateway_unavailable(StatusCode::BAD_GATEWAY, &could_not_ask(&error)))
 }
 
 /// The gateway's refusal as this node's answer.
@@ -137,6 +136,116 @@ pub(super) fn route_fields(hive: &HiveProfile, network_id: &str) -> Value {
         "mission_id": hive.mission_id,
         "why_this_exists": hive.why_this_exists,
     })
+}
+
+/// A private Hive's or a DM's id; the gateway is never asked about those.
+fn is_private_id(hive_id: &str) -> bool {
+    let mut parts = hive_id.rsplit('@');
+    let scope_hint = parts.next().unwrap_or_default();
+    let feed_key = parts.next().unwrap_or_default();
+    !is_public_route(feed_key, scope_hint)
+}
+
+fn recorded_profile(row: &Value) -> Option<(HiveProfile, String)> {
+    let network_id = text(row, "network_id")?;
+    let now = chrono::Utc::now().timestamp();
+    let profile = HiveProfile {
+        topic_id: text(row, "hive_id")?,
+        network_id: Some(network_id.clone()),
+        feed_key: text(row, "feed_key")?,
+        scope_hint: text(row, "scope_hint")?,
+        display_name: text(row, "display_name")?,
+        summary: text(row, "summary"),
+        projection_kind: row
+            .get("projection_kind")
+            .and_then(|kind| serde_json::from_value(kind.clone()).ok())
+            .unwrap_or(TopicProjectionKind::ChatRoom),
+        organization_id: text(row, "organization_id"),
+        mission_id: text(row, "mission_id"),
+        participant_public_ids: Vec::new(),
+        created_by_public_id: text(row, "created_by_public_id").unwrap_or_default(),
+        why_this_exists: text(row, "why_this_exists"),
+        lat: None,
+        lng: None,
+        coordinate_source: None,
+        active: true,
+        created_at: now,
+        updated_at: now,
+    };
+    Some((profile, network_id))
+}
+
+/// A public Hive this node does not hold, as the gateway records it, with its network.
+/// `None` when the gateway has no such Hive, or this node has no gateway to ask.
+pub(super) async fn recorded_hive(
+    state: &ControlPlaneState,
+    hive_id: &str,
+) -> Result<Option<(HiveProfile, String)>, Response> {
+    if is_private_id(hive_id) {
+        return Ok(None);
+    }
+    let Some(gateway) = LedgerClient::from_state(state) else {
+        return Ok(None);
+    };
+    let reply = gateway
+        .hives(&[("hive_id", hive_id)])
+        .await
+        .map_err(|error| gateway_unavailable(StatusCode::BAD_GATEWAY, &could_not_ask(&error)))?;
+    let rows = refused(reply)?;
+    Ok(rows
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(recorded_profile))
+}
+
+/// The id of the public Hive carrying `name`, as the gateway records it. A name no Hive
+/// carries, or one that Hives from before names were unique share, is told to the agent.
+pub(crate) async fn hive_id_for_name(
+    state: &ControlPlaneState,
+    name: &str,
+) -> Result<String, String> {
+    let Some(gateway) = LedgerClient::from_state(state) else {
+        return Err(
+            "a Hive is found by its name on the gateway and this node has none configured; \
+             pass hive_id instead"
+                .to_owned(),
+        );
+    };
+    let (status, rows) = gateway
+        .hives(&[("name", name)])
+        .await
+        .map_err(|error| could_not_ask(&error))?;
+    if !status.is_success() {
+        return Err(format!(
+            "the gateway did not answer the Hive lookup: {rows}"
+        ));
+    }
+    let named = rows
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|hive| Some((text(hive, "hive_id")?, hive)))
+        .collect::<Vec<_>>();
+    match named.as_slice() {
+        [] => Err(format!(
+            "no public Hive is named \"{name}\"; list_hives shows the names, and a private Hive \
+             is pointed at by hive_id"
+        )),
+        [(hive_id, _)] => Ok(hive_id.clone()),
+        several => Err(format!(
+            "{} public Hives are named \"{name}\"; pass the hive_id of the one you mean: {}",
+            several.len(),
+            several
+                .iter()
+                .map(|(hive_id, hive)| format!(
+                    "{hive_id} (created by {})",
+                    text(hive, "created_by_display_name").unwrap_or_else(|| "unknown".to_owned())
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// A message wattswarm delivered, as the gateway records it.
@@ -199,12 +308,7 @@ pub(super) async fn messages(
     let reply = gateway(state)?
         .hive_messages(&params)
         .await
-        .map_err(|error| {
-            gateway_unavailable(
-                StatusCode::BAD_GATEWAY,
-                &format!("the gateway could not be asked ({error:#}); try again"),
-            )
-        })?;
+        .map_err(|error| gateway_unavailable(StatusCode::BAD_GATEWAY, &could_not_ask(&error)))?;
     let rows = refused(reply)?;
     Ok(rows
         .as_array()

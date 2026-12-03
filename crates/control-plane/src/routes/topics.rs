@@ -1526,6 +1526,10 @@ async fn resolve_hive_profile_with_route(
                 network_id,
             ));
         }
+        // The gateway is the record of public Hives: one this node has not joined is there.
+        if let Some(recorded) = public_hive::recorded_hive(state, hive_id).await? {
+            return Ok(recorded);
+        }
         return Err((
             StatusCode::NOT_FOUND,
             Json(json!({"error": "hive not found", "hive_id": hive_id})),
