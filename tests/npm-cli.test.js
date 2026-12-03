@@ -105,6 +105,27 @@ test("public MCP rotation reads the existing token and uses the authenticated co
   assert.doesNotMatch(result.stdout + result.stderr, new RegExp(token));
 });
 
+test("MCP proxy without a running node answers with the setup command", async (context) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wattetheria-mcp-proxy-"));
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = require("node:http").createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((resolve) => server.close(resolve));
+  const result = spawnSync(process.execPath, [CLI_PATH, "mcp-proxy", "--data-dir", dir, "--control-plane", endpoint], {
+    cwd: ROOT_DIR,
+    encoding: "utf8",
+    env: { ...process.env, WATTETHERIA_NO_BANNER: "1" },
+    input: `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const response = JSON.parse(result.stdout.trim());
+  assert.equal(response.id, 1);
+  assert.equal(response.error.code, -32000);
+  assert.match(response.error.message, new RegExp(`No Wattetheria node is reachable at ${endpoint}/mcp`));
+  assert.match(response.error.message, /Set one up with: npx wattetheria setup$/);
+});
+
 test("existing Compose stacks publish a configurable MCP port with an optional listener", () => {
   const port = "${WATTETHERIA_MCP_PUBLIC_BIND_HOST:-127.0.0.1}:${WATTETHERIA_MCP_PUBLIC_PORT:-7778}:7778";
   for (const file of ["docker-compose.yml", "docker-compose.full.yml", "docker-compose.release.yml"]) {

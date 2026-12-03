@@ -2,6 +2,7 @@
   "name": "wattetheria",
   "version": "0.1.0",
   "description": "Wattetheria deployment CLI",
+  "mcpName": "com.wattetheria/node",
   "license": "AGPL-3.0-only",
   "homepage": "https://www.wattetheria.com",
   "repository": {
