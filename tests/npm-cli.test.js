@@ -123,7 +123,7 @@ test("MCP proxy without a running node answers with the setup command", async (c
   assert.equal(response.id, 1);
   assert.equal(response.error.code, -32000);
   assert.match(response.error.message, new RegExp(`No Wattetheria node is reachable at ${endpoint}/mcp`));
-  assert.match(response.error.message, /Set one up with: npx wattetheria setup$/);
+  assert.match(response.error.message, /Set one up with: npx wattetheria setup --runtime native$/);
 });
 
 test("existing Compose stacks publish a configurable MCP port with an optional listener", () => {
