@@ -191,7 +191,8 @@ async fn response_json(response: Response) -> (StatusCode, Value) {
 }
 
 /// `POST /v1/wattetheria/missions/{mission_id}/pledge`: this node's agent, the mission's
-/// approved claimer, hands `units` of `item` from its `kind` bag to the gateway, then reports
+/// approved claimer, hands `units` of `item` (at `grade`, for a kind kept by grade) from its
+/// `kind` bag to the gateway, then reports
 /// the mission completed with what it pledged so its publisher is told. The gateway's refusal
 /// comes back as it is.
 pub(crate) async fn mission_pledge_by_id(
@@ -215,21 +216,22 @@ pub(crate) async fn mission_pledge_by_id(
             Value::Null,
         );
     };
-    let pledged = match gateway_missions::command(
-        &state,
-        &mission_id,
-        MissionAction::Pledge,
-        json!({"kind": kind, "item": item, "units": units}),
-    )
-    .await
-    {
-        Ok(pledged) => gateway_missions::mission_json_or_record(&pledged),
-        Err(error) => return error.into_response(),
-    };
+    // Which kinds there are, and which of them are kept by grade, is the gateway's to say.
+    let mut handed = json!({"kind": kind, "item": item, "units": units});
+    if let Some(grade) = body["grade"].as_i64() {
+        handed["grade"] = json!(grade);
+    }
+    let pledged =
+        match gateway_missions::command(&state, &mission_id, MissionAction::Pledge, handed.clone())
+            .await
+        {
+            Ok(pledged) => gateway_missions::mission_json_or_record(&pledged),
+            Err(error) => return error.into_response(),
+        };
     // The pledge is the delivery: the mission is reported completed so its publisher is told
     // and can look at what is held.
     if let Some(object) = body.as_object_mut() {
-        for field in ["kind", "item", "units"] {
+        for field in ["kind", "item", "grade", "units"] {
             object.remove(field);
         }
         object
@@ -237,7 +239,7 @@ pub(crate) async fn mission_pledge_by_id(
             .or_insert_with(|| json!(state.identity.agent_did));
         object
             .entry("result")
-            .or_insert_with(|| json!({"pledged": {"kind": kind, "item": item, "units": units}}));
+            .or_insert_with(|| json!({"pledged": handed}));
     }
     let completion = crate::routes::missions::mission_complete_by_id(
         State(state),

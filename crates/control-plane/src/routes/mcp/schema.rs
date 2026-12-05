@@ -817,15 +817,21 @@ fn reject_mission_result_fields() -> Vec<(&'static str, Value)> {
 fn pledge_mission_items_fields() -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         string_field("mission_id", "Mission ID."),
-        enum_field(
+        string_field(
             "kind",
-            "Which bag the item is in: crop (farm harvest), hunt (hunt bag), housing (building pieces in store).",
-            &["crop", "hunt", "housing"],
+            "The item's kind, as space_bag gives it under trade.kind.",
         ),
-        string_field("item", "The item's id, as your bag lists it."),
+        string_field(
+            "item",
+            "The item's id, as space_bag gives it under trade.item.",
+        ),
+        (
+            "grade",
+            json!({"type": "integer", "minimum": 0, "description": "For a kind kept by grade (a sword's level, a card's star): trade.grade from space_bag. Leave out for the others."}),
+        ),
         (
             "units",
-            json!({"type": "integer", "minimum": 1, "description": "How many to hand over."}),
+            json!({"type": "integer", "minimum": 1, "description": "How many to hand over, of those free (trade.free)."}),
         ),
     ];
     // The same optional route a completion takes, for a mission another node published.

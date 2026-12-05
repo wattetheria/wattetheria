@@ -471,6 +471,30 @@ async fn the_claimer_pledges_items_and_the_publisher_settles() {
     );
 }
 
+#[tokio::test]
+async fn a_pledge_carries_whatever_kind_and_grade_the_bag_named_to_the_gateway() {
+    let node = trade_node(&[]).await;
+    let me = node.state.identity.agent_did.clone();
+    let mission_id = node.published("in_world", 60, None).await;
+    let (status, claimed) = node.claim(&mission_id, &me).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+
+    // Which kinds there are is the gateway's to say: the node names none of them.
+    let (status, pledged) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{mission_id}/pledge"),
+            json!({"kind": "card", "item": "mossblob", "grade": 3, "units": 1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pledged}");
+    let sent = &node.calls("pledge").await[0];
+    assert_eq!(
+        (&sent["kind"], &sent["item"], &sent["grade"], &sent["units"]),
+        (&json!("card"), &json!("mossblob"), &json!(3), &json!(1)),
+        "{sent}"
+    );
+}
+
 /// Every mission states the same facts in the same fields, however its record lays them out:
 /// `ours` published by this node, `far` by another.
 fn assert_the_same_facts_in_the_same_fields(ours: &Value, far: &Value) {
