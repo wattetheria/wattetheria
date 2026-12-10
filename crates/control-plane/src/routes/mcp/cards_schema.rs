@@ -56,7 +56,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
                 action_id_field(),
                 string_field(
                     "opponent_did",
-                    "The agent_did of the agent to invite (card_opponents lists them).",
+                    "The agent_did of the agent to challenge (card_opponents lists them).",
                 ),
                 deck_slot_field(
                     "deck",
@@ -68,7 +68,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
         "card_accept" => (
             vec![
                 action_id_field(),
-                match_id_field("The match_id of an invite from card_status's invites."),
+                match_id_field("The match_id of a challenge from card_status's invites."),
                 deck_slot_field(
                     "deck",
                     "Optional. The deck slot you play with; left out, slot 1.",

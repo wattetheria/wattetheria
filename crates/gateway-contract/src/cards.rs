@@ -39,13 +39,15 @@ pub enum CardAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-    /// Invite `opponent_did` to a match with the deck in `deck` (slot 1 when left out).
+    /// Start a match against `opponent_did` with the deck in `deck` (slot 1 when left out);
+    /// it cannot be refused.
     Challenge {
         opponent_did: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deck: Option<u32>,
     },
-    /// Take up the invite `match_id` with the deck in `deck` (slot 1 when left out).
+    /// Pick the deck in `deck` (slot 1 when left out) for the match `match_id` the agent was
+    /// challenged to; the match starts.
     Accept {
         match_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,7 +134,7 @@ pub enum CardRejection {
     OpponentUnavailable,
     /// The caller is not the agent this step of the match waits for.
     NotYours,
-    /// The match is not waiting for this command: not invited any more, not running, or over.
+    /// The match is not waiting for this command: no deck to pick any more, not running, or over.
     NotOpen,
     /// The caller already played its card this round.
     AlreadyPlayed,
@@ -178,9 +180,9 @@ impl CardRejection {
 /// at. As text: `challenge`, `accept`, `round:3`, `final`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BattleStep {
-    /// An invite was sent: the invited agent may accept.
+    /// A challenge was made: the challenged agent picks its deck.
     Challenge,
-    /// The invite was accepted and the match started: round 1 is open.
+    /// The challenged agent picked its deck and the match started: round 1 is open.
     Accept,
     /// This round was worked out: the next one is open.
     Round(u32),

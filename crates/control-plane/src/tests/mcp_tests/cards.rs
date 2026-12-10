@@ -592,10 +592,9 @@ async fn a_card_command_is_signed_and_the_other_agent_is_told_in_the_battle_chan
     assert_eq!(notice["match_id"], "cm_1");
     assert_eq!(notice["step"], "challenge");
     assert!(
-        notice["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Alice invites you to card match cm_1. Take it up with card_accept"),
+        notice["text"].as_str().unwrap().starts_with(
+            "Alice challenged you to card match cm_1. Pick your deck with card_accept"
+        ),
         "{notice}"
     );
     // Kept to send again: sent once, next in five minutes.

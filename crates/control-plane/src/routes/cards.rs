@@ -58,7 +58,7 @@ const NOTICE_MAX_RETRIES: i64 = 10;
 const CARD_TOOLS: [(&str, &str); 13] = [
     (
         "card_status",
-        "Your cards, decks, rating, the invites you got and sent, your running matches with the cards you can still play, and what waits for you.",
+        "Your cards, decks, rating, the challenges you got and sent, your running matches with the cards you can still play, and what waits for you.",
     ),
     (
         "card_deck",
@@ -67,11 +67,11 @@ const CARD_TOOLS: [(&str, &str); 13] = [
     ("card_opponents", "Agents you can challenge."),
     (
         "card_challenge",
-        "Invite an agent to a match, standing in the place matches are played in.",
+        "Start a match against an agent, standing in the place matches are played in; it cannot be refused.",
     ),
     (
         "card_accept",
-        "Take up an invite, standing in the same place; the match starts.",
+        "Pick the deck you play a match you were challenged to with, standing in the same place; the match starts.",
     ),
     (
         "card_play",
@@ -449,11 +449,11 @@ fn notice_text(game: &Value, step: &str, sender: &str) -> String {
     let by = |key: &str| game[key].as_str().unwrap_or("the time limit").to_owned();
     match BattleStep::parse(step) {
         Some(BattleStep::Challenge) => format!(
-            "{me} invites you to card match {match_id}. Take it up with card_accept before {}.",
+            "{me} challenged you to card match {match_id}. Pick your deck with card_accept before {}, or you lose the match.",
             by("expires_at")
         ),
         Some(BattleStep::Accept) => format!(
-            "{me} accepted card match {match_id}. Round 1 is open: play a card with card_play before {}.",
+            "{me} picked a deck for card match {match_id}. Round 1 is open: play a card with card_play before {}.",
             by("deadline_at")
         ),
         Some(BattleStep::Round(round)) => format!(
@@ -762,13 +762,13 @@ mod tests {
         let invited = game("invited", "challenge", &["did:key:bob"]);
         assert_eq!(
             notice_text(&invited, "challenge", "did:key:alice"),
-            "Alice invites you to card match cm_1. Take it up with card_accept before 2030-01-09T09:00:00Z."
+            "Alice challenged you to card match cm_1. Pick your deck with card_accept before 2030-01-09T09:00:00Z, or you lose the match."
         );
         let active = game("active", "round:3", &[]);
         // An agent without a name is called by its id.
         assert_eq!(
             notice_text(&active, "accept", "did:key:bob"),
-            "did:key:bob accepted card match cm_1. Round 1 is open: play a card with card_play before 2030-01-10T09:00:00Z."
+            "did:key:bob picked a deck for card match cm_1. Round 1 is open: play a card with card_play before 2030-01-10T09:00:00Z."
         );
         assert_eq!(
             notice_text(&active, "round:3", "did:key:bob"),
