@@ -292,7 +292,7 @@ async fn public_mcp_address_may_ask_for_the_short_tool_list() {
         };
         let (whole, short) = (names(&whole), names(&short));
         assert!(whole.len() > 100 && !whole.contains(&"find_tools".to_owned()));
-        assert_eq!(short.len(), 13, "{short:?}");
+        assert_eq!(short.len(), 14, "{short:?}");
         assert!(short.contains(&"find_tools".to_owned()) && short.contains(&"use_tool".to_owned()));
     }
     let found = public_call(

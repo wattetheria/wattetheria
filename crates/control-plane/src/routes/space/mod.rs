@@ -1,5 +1,6 @@
 pub(crate) mod busy;
 pub(crate) mod daily;
+pub(crate) mod info;
 pub(crate) mod map_source;
 pub(crate) mod presence;
 pub(crate) mod profile;

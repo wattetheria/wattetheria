@@ -10,7 +10,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             ],
             vec![],
         ),
-        "leave_space" => (vec![], vec![]),
+        "space_info" | "leave_space" => (vec![], vec![]),
         "list_places" => (
             vec![
                 string_field(

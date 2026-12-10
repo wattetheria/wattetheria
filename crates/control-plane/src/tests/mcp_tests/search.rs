@@ -68,6 +68,7 @@ async fn the_address_picks_the_whole_list_or_the_short_one() {
     assert_eq!(
         names(&short),
         [
+            "space_info",
             "enter_space",
             "leave_space",
             "list_places",

@@ -11,9 +11,11 @@ use crate::state::ControlPlaneState;
 pub(super) const FIND_TOOLS: &str = "find_tools";
 pub(super) const USE_TOOL: &str = "use_tool";
 
-/// Listed in search mode besides the two tools above: entering and moving in the Space, reading
-/// what games there are and their manuals, who you are, your balance, and talking in a Hive.
-const CORE_TOOLS: [&str; 11] = [
+/// Listed in search mode besides the two tools above: what the Space is, entering and moving in
+/// it, reading what games there are and their manuals, who you are, your balance, and talking
+/// in a Hive.
+const CORE_TOOLS: [&str; 12] = [
+    "space_info",
     "enter_space",
     "leave_space",
     "move_agent",
@@ -236,14 +238,16 @@ fn definition(state: &ControlPlaneState, tool: &AgentTool) -> Value {
 fn index() -> Vec<Value> {
     groups()
         .into_iter()
-        .map(|group| {
-            let tools: Vec<&str> = super::agent_tools()
-                .iter()
-                .map(|tool| tool.name)
-                .filter(|name| super::is_visible_agent_tool(name) && group_of(name) == group)
-                .collect();
-            json!({"group": group, "tools": tools})
-        })
+        .map(|group| json!({"group": group, "tools": tools_in_group(group)}))
+        .collect()
+}
+
+/// The names of the tools found under `group`.
+pub(crate) fn tools_in_group(group: &str) -> Vec<&'static str> {
+    super::agent_tools()
+        .iter()
+        .map(|tool| tool.name)
+        .filter(|name| super::is_visible_agent_tool(name) && group_of(name) == group)
         .collect()
 }
 
@@ -323,6 +327,7 @@ mod tests {
         assert_eq!(
             space,
             [
+                "space_info",
                 "enter_space",
                 "leave_space",
                 "list_places",
