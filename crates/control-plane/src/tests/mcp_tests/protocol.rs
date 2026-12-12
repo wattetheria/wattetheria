@@ -114,9 +114,11 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "smithy_buy",
     "smithy_forge",
     "smithy_enhance",
+    "smithy_repair",
     "hunt_equip",
     "hunt_sell",
     "hunt_buy",
+    "hunt_gather",
     "card_status",
     "card_deck",
     "card_opponents",
@@ -283,7 +285,7 @@ async fn mcp_space_five_tools_execute_owned_routes_and_expose_mention_schema() {
             }
             "list_places" => {
                 let places = result["places"].as_array().unwrap();
-                assert_eq!(places.len(), 25);
+                assert_eq!(places.len(), 28);
                 assert!(
                     places
                         .iter()

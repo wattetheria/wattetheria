@@ -58,6 +58,9 @@ async fn spawn_mock_gateway() -> (String, MockHunt) {
                         {"spawn_id": "cliff_wraith-4", "status": "closed", "tile": [170, 120],
                          "around": [[170, 119]]},
                     ],
+                    "nodes": [
+                        {"node_id": "herb_patch-1", "ready": true, "tile": BLOB, "around": AROUND},
+                    ],
                 }))
             }),
         )
@@ -172,33 +175,52 @@ async fn mcp_lists_the_hunt_tools_with_precise_schemas() {
         (&retreat["minimum"], &retreat["maximum"]),
         (&json!(1), &json!(100))
     );
-    for smithy in ["smithy_buy", "smithy_forge", "smithy_enhance"] {
+    for smithy in [
+        "smithy_buy",
+        "smithy_forge",
+        "smithy_enhance",
+        "smithy_repair",
+    ] {
         assert_schema_requires(find_tool(tools, smithy), &["action_id"]);
     }
+    // The sword or the armour: one tool each for forging and enhancing, told apart by what is
+    // named. Ids are the gateway's, so none is listed here.
+    let forge = &find_tool(tools, "smithy_forge")["inputSchema"]["properties"];
+    assert_eq!(forge["item"]["type"], "string");
+    assert!(forge["item"].get("enum").is_none());
+    let slots = json!(["helmet", "chest", "gloves", "boots"]);
+    for smithy in ["smithy_enhance", "smithy_repair"] {
+        assert_eq!(
+            find_tool(tools, smithy)["inputSchema"]["properties"]["slot"]["enum"],
+            slots,
+            "{smithy}"
+        );
+    }
+    assert_schema_requires(find_tool(tools, "hunt_gather"), &["action_id", "node_id"]);
     let sell = find_tool(tools, "hunt_sell");
     assert_schema_requires(sell, &["action_id", "count", "gem"]);
     assert_eq!(
         sell["inputSchema"]["properties"]["gem"]["enum"],
         json!(["blessing", "soul", "chaos", "diamond"])
     );
-    assert_schema_requires(find_tool(tools, "hunt_buy"), &["action_id", "count"]);
+    let buy = find_tool(tools, "hunt_buy");
+    assert_schema_requires(buy, &["action_id", "count"]);
+    assert_eq!(buy["inputSchema"]["properties"]["item"]["type"], "string");
+    // One of a sword, a piece of armour or a slot to bare; which swords and pieces there are
+    // is the gateway's to say.
     let equip = find_tool(tools, "hunt_equip");
-    assert_schema_requires(equip, &["action_id", "weapon"]);
-    assert_eq!(
-        equip["inputSchema"]["properties"]["weapon"]["enum"],
-        json!([
-            "stick",
-            "training_sword",
-            "copper_sword",
-            "iron_sword",
-            "steel_sword"
-        ])
-    );
+    assert_schema_requires(equip, &["action_id"]);
+    let equip = &equip["inputSchema"]["properties"];
+    assert!(equip["weapon"].get("enum").is_none(), "{equip}");
+    assert_eq!(equip["armor"]["type"], "string");
+    assert_eq!(equip["take_off"]["enum"], slots);
+    let zone = &find_tool(tools, "hunt_area")["inputSchema"]["properties"]["zone"];
+    assert!(zone.get("enum").is_none(), "{zone}");
     // No tool text gives a chance.
     for tool in tools.iter().filter(|tool| {
         tool["name"]
             .as_str()
-            .is_some_and(|name| name.starts_with("hunt_"))
+            .is_some_and(|name| name.starts_with("hunt_") || name.starts_with("smithy_"))
     }) {
         assert!(
             !tool["description"].as_str().unwrap().contains('%'),
@@ -287,6 +309,9 @@ async fn hunt_commands_are_signed_with_the_presence_and_hold_the_agent() {
     );
     assert_eq!(blob["move_agent"], json!({"tile": blob["stand_at"]}));
     assert!(area["spawns"][1].get("stand_at").is_none(), "{area}");
+    // So does a gathering node.
+    let herbs = &area["nodes"][0];
+    assert_eq!(herbs["move_agent"], json!({"tile": herbs["stand_at"]}));
 
     for bad in [
         json!({"spawn_id": "mossblob-1"}),
@@ -400,4 +425,110 @@ async fn hunt_refusals_say_where_to_stand_and_reads_fill_in_self() {
     );
     let bag = content(&call(app, &token, "space_bag", json!({})).await);
     assert_eq!(bag["agent_did"], state.agent_did);
+}
+
+#[tokio::test]
+async fn armour_supplies_and_gathering_go_through_the_hunt_tools() {
+    let (_dir, app, token, state, mock) = entered().await;
+
+    // The same tool puts a piece of armour on or takes one off: one of the three, no more.
+    for (arguments, sent) in [
+        (
+            json!({"action_id": "w2", "armor": "ranger_helmet"}),
+            json!({"action": "wear", "armor": "ranger_helmet"}),
+        ),
+        (
+            json!({"action_id": "w3", "take_off": "boots"}),
+            json!({"action": "take_off", "slot": "boots"}),
+        ),
+    ] {
+        let done = call(app.clone(), &token, "hunt_equip", arguments).await;
+        assert_eq!(done["result"]["isError"], false, "{done}");
+        let payload = mock.actions.lock().await.last().cloned().unwrap()["payload"].clone();
+        for (key, value) in sent.as_object().unwrap() {
+            assert_eq!(&payload[key], value, "{payload}");
+        }
+        assert!(payload.get("take_off").is_none(), "{payload}");
+    }
+    let sent_so_far = mock.actions.lock().await.len();
+    for bad in [
+        json!({"action_id": "w4"}),
+        json!({"action_id": "w5", "weapon": "copper_sword", "armor": "ranger_helmet"}),
+        json!({"action_id": "w6", "take_off": "cape"}),
+    ] {
+        let refused = call(app.clone(), &token, "hunt_equip", bad).await;
+        assert_eq!(content(&refused)["error"], "invalid", "{refused}");
+    }
+    assert_eq!(mock.actions.lock().await.len(), sent_so_far);
+
+    // Armour is forged, enhanced and repaired by the smithy tools, supplies bought by hunt_buy.
+    for (tool, arguments, sent) in [
+        (
+            "smithy_forge",
+            json!({"action_id": "a1", "item": "ranger_helmet"}),
+            json!({"action": "smithy_forge", "item": "ranger_helmet"}),
+        ),
+        (
+            "smithy_enhance",
+            json!({"action_id": "a2", "slot": "helmet"}),
+            json!({"action": "smithy_enhance", "slot": "helmet"}),
+        ),
+        (
+            "smithy_repair",
+            json!({"action_id": "a3"}),
+            json!({"action": "smithy_repair"}),
+        ),
+        (
+            "hunt_buy",
+            json!({"action_id": "a4", "item": "torch", "count": 2}),
+            json!({"action": "buy", "item": "torch", "count": 2}),
+        ),
+    ] {
+        let done = call(app.clone(), &token, tool, arguments).await;
+        assert_eq!(done["result"]["isError"], false, "{tool}: {done}");
+        let payload = mock.actions.lock().await.last().cloned().unwrap()["payload"].clone();
+        for (key, value) in sent.as_object().unwrap() {
+            assert_eq!(&payload[key], value, "{tool}: {payload}");
+        }
+    }
+    assert!(
+        mock.actions.lock().await.last().unwrap()["payload"]
+            .get("slot")
+            .is_none()
+    );
+
+    // Gathering is a signed command that holds the agent like a fight, and a refusal for
+    // standing in the wrong spot says how to walk to the node.
+    state.busy.set(&state.local_db, 0);
+    let far = content(
+        &call(
+            app.clone(),
+            &token,
+            "hunt_gather",
+            json!({"action_id": "far", "node_id": "herb_patch-1"}),
+        )
+        .await,
+    );
+    assert_eq!(far["error"], "not_beside", "{far}");
+    assert!(far["details"]["move_agent"]["tile"].is_array(), "{far}");
+    state.busy.set(&state.local_db, 0);
+    let gathered = call(
+        app.clone(),
+        &token,
+        "hunt_gather",
+        json!({"action_id": "g1", "node_id": "herb_patch-1"}),
+    )
+    .await;
+    assert_eq!(gathered["result"]["isError"], false, "{gathered}");
+    let payload = mock.actions.lock().await.last().cloned().unwrap()["payload"].clone();
+    assert_eq!(payload["action"], "gather");
+    assert_eq!(payload["node_id"], "herb_patch-1");
+    let walk = call(
+        app.clone(),
+        &token,
+        "move_agent",
+        json!({"tile": AROUND[0]}),
+    )
+    .await;
+    assert_eq!(content(&walk)["error"], "busy", "{walk}");
 }

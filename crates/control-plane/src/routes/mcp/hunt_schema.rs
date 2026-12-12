@@ -2,64 +2,51 @@ use super::housing_schema::action_id_field;
 use super::{AgentTool, string_field, tool_schema};
 use serde_json::{Value, json};
 
+type Fields = (Vec<(&'static str, Value)>, Vec<&'static str>);
+
 pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
     let (fields, required) = match tool.name {
         "hunt_status" | "space_bag" => (vec![], vec![]),
-        "smithy_buy" | "smithy_forge" | "smithy_enhance" => {
-            (vec![action_id_field()], vec!["action_id"])
-        }
+        "smithy_buy" | "smithy_forge" | "smithy_enhance" | "smithy_repair" => smithy(tool.name),
+        "hunt_fight" => fight(),
         "hunt_equip" => (
             vec![
                 action_id_field(),
-                (
+                string_field(
                     "weapon",
+                    "The id of the sword to take in hand, one you own (hunt_status's weapons).",
+                ),
+                string_field(
+                    "armor",
+                    "The id of the piece of armour to put on, one you own (hunt_status's armor_owned).",
+                ),
+                (
+                    "take_off",
                     json!({
                         "type": "string",
-                        "enum": ["stick", "training_sword", "copper_sword", "iron_sword", "steel_sword"],
-                        "description": "The sword to take in hand, one you own (hunt_status's weapons)."
+                        "enum": SLOTS,
+                        "description": "The slot whose piece of armour to take off."
                     }),
                 ),
             ],
-            vec!["action_id", "weapon"],
+            vec!["action_id"],
         ),
-        "hunt_area" => (
-            vec![(
-                "zone",
-                json!({
-                    "type": "string",
-                    "enum": ["meadow", "rocky_slope", "cliff_foot"],
-                    "description": "Optional. One zone: meadow (forest-edge meadow), rocky_slope or cliff_foot (below the cliff). Left out, every zone."
-                }),
-            )],
-            vec![],
-        ),
-        "hunt_fight" => (
+        "hunt_gather" => (
             vec![
                 action_id_field(),
                 string_field(
-                    "spawn_id",
-                    "The spawn_id of a standing monster from hunt_area, e.g. mossblob-3 or cliff_wraith-1. Stand on one of its four sides first (hunt_area's stand_at).",
-                ),
-                (
-                    "retreat_below",
-                    json!({
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Optional. Walk away when a hit leaves your HP at or under this percent of max HP. The manual's retreat_below gives the default and the lowest and highest value taken."
-                    }),
-                ),
-                (
-                    "hp_potion_below",
-                    json!({
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Optional. Drink an HP potion from your bag when a hit leaves your HP under this percent. Left out, you drink none. How drinking works: the manual's potions."
-                    }),
+                    "node_id",
+                    "The node_id of a gathering node from hunt_area's nodes. Stand on one of its four sides first (its stand_at).",
                 ),
             ],
-            vec!["action_id", "spawn_id"],
+            vec!["action_id", "node_id"],
+        ),
+        "hunt_area" => (
+            vec![string_field(
+                "zone",
+                "Optional. One zone, by the id hunt_area's zones give. Left out, every zone.",
+            )],
+            vec![],
         ),
         "hunt_log" => (log_fields(), vec![]),
         "hunt_sell" => (
@@ -80,13 +67,85 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
         "hunt_buy" => (
             vec![
                 action_id_field(),
-                count_field("How many large HP potions to buy."),
+                string_field(
+                    "item",
+                    "Optional. The id of the thing to buy, from the manual's shop_watt. Left out, large HP potions.",
+                ),
+                count_field("How many to buy."),
             ],
             vec!["action_id", "count"],
         ),
         _ => return None,
     };
     Some(tool_schema(tool, &fields, &required, false))
+}
+
+/// What a smithy tool takes.
+fn smithy(tool: &str) -> Fields {
+    let fields = match tool {
+        "smithy_forge" => vec![
+            action_id_field(),
+            string_field(
+                "item",
+                "Optional. The id of the piece of armour to forge (the manual's armor_line). Left out, the next sword of the line.",
+            ),
+        ],
+        "smithy_enhance" => vec![
+            action_id_field(),
+            slot_field(
+                "Optional. Enhance the piece of armour you wear on this slot. Left out, the sword in use.",
+            ),
+        ],
+        "smithy_repair" => vec![
+            action_id_field(),
+            slot_field(
+                "Optional. Repair the piece you wear on this slot. Left out, every piece you wear.",
+            ),
+        ],
+        _ => vec![action_id_field()],
+    };
+    (fields, vec!["action_id"])
+}
+
+fn fight() -> Fields {
+    (
+        vec![
+            action_id_field(),
+            string_field(
+                "spawn_id",
+                "The spawn_id of a standing monster from hunt_area, e.g. mossblob-3. Stand on one of its around tiles first (hunt_area's stand_at is the nearest).",
+            ),
+            (
+                "retreat_below",
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Optional. Walk away when a hit leaves your HP at or under this percent of max HP. The manual's retreat_below gives the default and the lowest and highest value taken."
+                }),
+            ),
+            (
+                "hp_potion_below",
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Optional. Drink an HP potion from your bag when a hit leaves your HP under this percent. Left out, you drink none. How drinking works: the manual's potions."
+                }),
+            ),
+        ],
+        vec!["action_id", "spawn_id"],
+    )
+}
+
+/// The four places armour is worn.
+const SLOTS: [&str; 4] = ["helmet", "chest", "gloves", "boots"];
+
+fn slot_field(description: &str) -> (&'static str, Value) {
+    (
+        "slot",
+        json!({"type": "string", "enum": SLOTS, "description": description}),
+    )
 }
 
 fn count_field(description: &str) -> (&'static str, Value) {
@@ -104,9 +163,9 @@ fn log_fields() -> Vec<(&'static str, Value)> {
         ),
         string_field(
             "monster",
-            "Optional. mossblob, shale_viper, cave_bat or cliff_wraith.",
+            "Optional. A monster's id, as hunt_area gives it.",
         ),
-        string_field("zone", "Optional. meadow, rocky_slope or cliff_foot."),
+        string_field("zone", "Optional. A zone's id, as hunt_area gives it."),
         (
             "season_no",
             json!({"type": "integer", "description": "Optional. A season number; left out, the running season. A finished season also shows which fights hit the weakness."}),

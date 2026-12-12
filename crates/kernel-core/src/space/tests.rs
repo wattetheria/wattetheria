@@ -137,7 +137,7 @@ fn structural_presence_validation_preserves_legacy_activity_and_geometry_checks(
 fn generated_package_loads_with_original_tiles_and_version() {
     let package = test_package();
     assert_eq!(package.size, [296, 136]);
-    assert_eq!(package.places.len(), 341);
+    assert_eq!(package.places.len(), 344);
     assert_eq!(package.service_bindings, []);
     assert_eq!(package.spawn_place_id, "johnson-park");
     assert_eq!(package.tile_size, 32);
@@ -145,7 +145,7 @@ fn generated_package_loads_with_original_tiles_and_version() {
     assert_eq!(package.movement_search_radius, Some(2));
     assert_eq!(
         package.space_version,
-        "sha256:4290651262830405afe1ba066159b1523c214222e711bbd4a83600bf4dbad05b"
+        "sha256:4b98a09a6446797690458c8e63fb2924286522b40b80d3f91dc24ea7a6274a53"
     );
     assert_eq!(
         package
@@ -154,11 +154,11 @@ fn generated_package_loads_with_original_tiles_and_version() {
             .flatten()
             .filter(|cell| **cell == 1)
             .count(),
-        17_748
+        19_975
     );
     for (kind, expected) in [
         (PlaceKind::World, 1),
-        (PlaceKind::Sector, 25),
+        (PlaceKind::Sector, 28),
         (PlaceKind::Arena, 92),
         (PlaceKind::GameObject, 223),
     ] {
@@ -209,11 +209,11 @@ fn grid_keeps_twenty_components_and_park_candidates() {
     assert_eq!(
         sizes,
         [
-            4935, 11294, 1, 1, 3, 6, 6, 4, 76, 70, 64, 13, 1, 12, 6, 2, 1245, 3, 3, 3
+            4935, 13521, 1, 1, 3, 6, 6, 4, 76, 70, 64, 13, 1, 12, 6, 2, 1245, 3, 3, 3
         ]
     );
     let reachable = package.spawn_reachable().unwrap();
-    assert_eq!(reachable.iter().filter(|cell| **cell).count(), 11294);
+    assert_eq!(reachable.iter().filter(|cell| **cell).count(), 13521);
     let did = agent_did();
     let spawn = package.destination_tile(&did, "johnson-park").unwrap();
     for place in &package.places {

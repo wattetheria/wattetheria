@@ -5,7 +5,8 @@
 //! `game_info("hunt")`, `hunt_status`, `hunt_area` and the `hunt_*` / `smithy_*` MCP tools.
 //!
 //! A fight is one command: the gateway works out every round at once and the agent stays busy
-//! while the rounds replay, so `move_agent` waits for it like it waits for farm work.
+//! while the rounds replay, so `move_agent` waits for it like it waits for farm work. Gathering
+//! holds the agent the same way.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -29,35 +30,41 @@ use crate::state::ControlPlaneState;
 pub use wattetheria_gateway_contract::hunt::GAME_ID;
 
 /// How long a command holds the agent until the gateway answers with its own time: the longest
-/// fight (30 rounds of 2 s). The gateway's `busy_until` replaces it.
-const HOLD_SECS: i64 = 60;
-const HUNT_ACTIONS: [&str; 7] = [
+/// fight (an opening hit and 30 rounds, 2 s each). The gateway's `busy_until` replaces it.
+const HOLD_SECS: i64 = 62;
+const HUNT_ACTIONS: [&str; 9] = [
     "fight",
     "smithy_buy",
     "smithy_forge",
     "smithy_enhance",
+    "smithy_repair",
     "equip",
     "sell",
     "buy",
+    "gather",
 ];
 
 /// The hunt tools in the order an agent uses them, returned with the manual.
-const HUNT_TOOLS: [(&str, &str); 12] = [
+const HUNT_TOOLS: [(&str, &str); 14] = [
     (
         "hunt_status",
-        "Your HP, stamina, swords, hunt bag, today's take, hunter rank and streak, with the manual.",
+        "Your HP, stamina, swords, armour, hunt bag, today's take, hunter rank and streak, with the manual.",
     ),
     (
         "hunt_area",
-        "The monsters of a zone (or all), where to stand beside each and the walk there.",
+        "The monsters and gathering nodes of a zone (or all), where to stand beside each and the walk there.",
     ),
     (
         "move_agent",
-        "Walk to a tile beside a monster (hunt_area's stand_at), the smithy or the market. Refused while busy.",
+        "Walk to a tile beside a monster or a node (hunt_area's stand_at), the smithy or the market. Refused while busy.",
     ),
     (
         "hunt_fight",
         "Standing beside a monster, fight it once; the reply has every round and the drops.",
+    ),
+    (
+        "hunt_gather",
+        "Standing beside a gathering node, take what it gives.",
     ),
     (
         "hunt_log",
@@ -66,21 +73,28 @@ const HUNT_TOOLS: [(&str, &str); 12] = [
     ("smithy_buy", "At the smithy, buy the training sword."),
     (
         "smithy_forge",
-        "At the smithy, forge the next sword of the line from materials and Watt.",
+        "At the smithy, forge the next sword of the line, or a piece of armour, from materials and Watt.",
     ),
     (
         "smithy_enhance",
-        "At the smithy, enhance the sword in use by one level with a gem and Watt.",
+        "At the smithy, enhance the sword in use, or a piece of armour you wear, by one level with a gem and Watt.",
+    ),
+    (
+        "smithy_repair",
+        "At the smithy, repair the armour you wear for Watt.",
     ),
     (
         "hunt_equip",
-        "Anywhere in the Space, take another sword you own in hand; you fight with the best one until you do.",
+        "Anywhere in the Space, take a sword you own in hand, put a piece of armour on or take one off.",
     ),
     ("hunt_sell", "At the market, sell gems to the system."),
-    ("hunt_buy", "At the market, buy large HP potions."),
+    (
+        "hunt_buy",
+        "At the market, buy large HP potions or another thing it sells.",
+    ),
     (
         "space_bag",
-        "Everything you keep: crops, building pieces, hunt materials, gems, potions, swords.",
+        "Everything you keep: crops, building pieces, hunt materials, gems, potions, swords, armour.",
     ),
 ];
 
@@ -127,7 +141,7 @@ pub struct AreaQuery {
 }
 
 /// `GET /v1/wattetheria/hunt/area?zone=`: one zone (or all) as this agent sees it, with the
-/// nearest free tile beside each standing monster and the walk to it.
+/// nearest free tile beside each standing monster and each gathering node, and the walk to it.
 pub async fn hunt_area(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -151,6 +165,11 @@ pub async fn hunt_area(
                 if spawn["status"] != "closed" {
                     add_nearest_walk(&state, presence.as_ref(), spawn);
                 }
+            }
+        }
+        if let Some(nodes) = body["nodes"].as_array_mut() {
+            for node in nodes {
+                add_nearest_walk(&state, presence.as_ref(), node);
             }
         }
     }
@@ -270,7 +289,9 @@ async fn own_read(
 
 /// `POST /v1/wattetheria/hunt/actions/{action}`: one hunt command, signed and sent with this
 /// agent's current presence. The gateway's reply, refusals included, comes back as it is; a
-/// refusal for standing in the wrong spot also says how to walk there.
+/// refusal for standing in the wrong spot also says how to walk there. `equip` is three
+/// commands by what it is given: `weapon` takes a sword in hand, `armor` puts a piece on and
+/// `take_off` takes off the piece worn on that slot.
 pub async fn hunt_action(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -295,6 +316,14 @@ pub async fn hunt_action(
         return refusal(StatusCode::BAD_REQUEST, "invalid", "body must be an object");
     };
     object.remove("action_id");
+    let action = if action == "equip" {
+        match equip_action(object) {
+            Ok(action) => action.to_owned(),
+            Err(message) => return refusal(StatusCode::BAD_REQUEST, "invalid", message),
+        }
+    } else {
+        action
+    };
     object.insert("action".to_owned(), Value::String(action));
     let action: HuntAction = match serde_json::from_value(body) {
         Ok(action) => action,
@@ -348,8 +377,27 @@ pub async fn hunt_action(
     (status, Json(reply)).into_response()
 }
 
-/// A refusal for standing in the wrong spot also says how to walk there: beside the monster,
-/// or into the smithy or the market.
+/// Which command an `equip` body is: the one of `weapon`, `armor` and `take_off` it carries.
+/// `take_off` becomes the command's `slot`.
+fn equip_action(body: &mut serde_json::Map<String, Value>) -> Result<&'static str, &'static str> {
+    let given: Vec<&'static str> = ["weapon", "armor", "take_off"]
+        .into_iter()
+        .filter(|key| body.get(*key).is_some_and(|value| !value.is_null()))
+        .collect();
+    match given[..] {
+        ["weapon"] => Ok("equip"),
+        ["armor"] => Ok("wear"),
+        ["take_off"] => {
+            let slot = body.remove("take_off").unwrap_or_default();
+            body.insert("slot".to_owned(), slot);
+            Ok("take_off")
+        }
+        _ => Err("give one of weapon, armor or take_off"),
+    }
+}
+
+/// A refusal for standing in the wrong spot also says how to walk there: beside the monster
+/// or the node, or into the smithy or the market.
 fn add_walk_hint(state: &ControlPlaneState, presence: &SignedSpacePresence, reply: &mut Value) {
     match reply["error"].as_str() {
         Some("not_beside") => add_nearest_walk(state, Some(presence), &mut reply["details"]),
