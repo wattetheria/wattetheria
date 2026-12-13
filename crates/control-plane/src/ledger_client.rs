@@ -571,16 +571,21 @@ impl LedgerClient {
     }
 
     /// Asks the gateway's chain relay to send one signed transfer authorization (an x402
-    /// settle request) and pay its gas. Signed with this agent's `did:key`. The gateway's
-    /// status and body come back as they are.
+    /// settle request) and pay its gas. Signed with this agent's `did:key`. `payee_did` is the
+    /// agent the payment goes to, which the relay keeps in its record of who paid whom. The
+    /// gateway's status and body come back as they are.
     pub async fn settle_chain_authorization(
         &self,
         state: &ControlPlaneState,
         settle_request: &Value,
+        payee_did: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         const PATH: &str = "/api/chain/settle";
         let mut payload = settle_request.clone();
         payload["agent_did"] = json!(state.agent_did);
+        if let Some(payee_did) = payee_did {
+            payload["payee_did"] = json!(payee_did);
+        }
         let signature = state.sign_payload(&payload)?;
         let response = self
             .client

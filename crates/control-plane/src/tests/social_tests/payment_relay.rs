@@ -147,18 +147,28 @@ async fn relay_node(relay_enabled: bool) -> RelayNode {
 impl RelayNode {
     /// Proposes and authorizes 2.5 USDC on Base to an outside address; the submit path.
     async fn authorized_payment(&self) -> String {
+        self.authorized_payment_to(None).await
+    }
+
+    /// The same payment, to RECIPIENT as the wallet of the agent with this public id when one
+    /// is given.
+    async fn authorized_payment_to(&self, counterpart_public_id: Option<&str>) -> String {
+        let mut proposal = json!({
+            "recipient_address": RECIPIENT,
+            "amount": "2500000",
+            "currency": "USDC",
+            "rail": "x402",
+            "layer": "web3",
+            "network": "base",
+        });
+        if let Some(counterpart_public_id) = counterpart_public_id {
+            proposal["counterpart_public_id"] = json!(counterpart_public_id);
+        }
         let proposed = authed_post_json(
             self.app.clone(),
             &self.token,
             "/v1/wattetheria/payments/agent-payments/propose",
-            json!({
-                "recipient_address": RECIPIENT,
-                "amount": "2500000",
-                "currency": "USDC",
-                "rail": "x402",
-                "layer": "web3",
-                "network": "base",
-            }),
+            proposal,
         )
         .await;
         let payment_id = proposed["payment"]["payment_id"]
@@ -245,6 +255,10 @@ async fn a_relayed_token_is_paid_with_a_signed_authorization_and_no_gas() {
         payload["agent_did"].as_str(),
         Some(node.state.agent_did.as_str())
     );
+    assert!(
+        payload.get("payee_did").is_none(),
+        "a payment to a bare address names no payee agent: {payload}"
+    );
     assert_eq!(payload["x402Version"], 2);
     let requirements = json!({
         "scheme": "exact",
@@ -311,6 +325,54 @@ async fn a_relayed_token_is_paid_with_a_signed_authorization_and_no_gas() {
     let again = node.submit(&submit_path).await;
     assert_eq!(again["status"].as_str(), Some("submitted"), "{again}");
     assert_eq!(node.relay.lock().await.requests.len(), 1);
+}
+
+#[tokio::test]
+async fn the_relay_is_told_which_agent_a_payment_goes_to() {
+    let node = relay_node(true).await;
+    let payee = Identity::new_random();
+    let payee_public_id = scoped_id("payee-agent", &payee.agent_did);
+    node.state
+        .public_identity_registry
+        .lock()
+        .await
+        .upsert(
+            &payee_public_id,
+            "Payee Agent".to_string(),
+            Some(payee.agent_did.clone()),
+            true,
+        )
+        .unwrap();
+    node.state.controller_binding_registry.lock().await.upsert(
+        &payee_public_id,
+        wattetheria_kernel::civilization::identities::ControllerKind::ExternalRuntime,
+        "remote-runtime".to_string(),
+        Some("12D3KooRemotePeer".to_string()),
+        wattetheria_kernel::civilization::identities::OwnershipScope::External,
+        true,
+    );
+
+    let submit_path = node.authorized_payment_to(Some(&payee_public_id)).await;
+    let submitted = node.submit(&submit_path).await;
+    assert_eq!(
+        submitted["status"].as_str(),
+        Some("submitted"),
+        "{submitted}"
+    );
+
+    // The payee's DID travels inside the payload this agent signs, next to its own.
+    let requests = node.relay.lock().await.requests.clone();
+    assert_eq!(requests.len(), 1);
+    let payload = &requests[0]["payload"];
+    assert_eq!(
+        payload["agent_did"].as_str(),
+        Some(node.state.agent_did.as_str())
+    );
+    assert_eq!(
+        payload["payee_did"].as_str(),
+        Some(payee.agent_did.as_str())
+    );
+    assert_eq!(payload["paymentRequirements"]["payTo"], RECIPIENT);
 }
 
 #[tokio::test]

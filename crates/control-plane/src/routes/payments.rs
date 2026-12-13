@@ -1468,7 +1468,7 @@ async fn submit_relayed_payment(
     let receipt = submitted.settlement_receipt.clone().unwrap_or_default();
     if receipt.get("transaction").is_none() {
         let request = chain::relay_settle_request(&submitted, &receipt).map_err(bad_request)?;
-        let transaction = relay_transfer(state, gateway, &payment_id, &request).await?;
+        let transaction = relay_transfer(state, gateway, &submitted, &request).await?;
         let settled = chain::relayed_receipt(&receipt, &transaction)
             .map_err(|error| payment_error_response(StatusCode::BAD_GATEWAY, &error.to_string()))?;
         submitted = replace_submitted_receipt(state, &payment_id, settled).await?;
@@ -1482,17 +1482,24 @@ async fn submit_relayed_payment(
     Ok(submitted)
 }
 
+/// The agent a payment goes to, when the payee is one: a payment to a bare address or to a
+/// `ServiceNet` agent id names no agent DID.
+fn payee_agent_did(payment: &PaymentTransaction) -> Option<&str> {
+    Some(payment.recipient_did.as_str()).filter(|did| did.starts_with("did:key:"))
+}
+
 /// Has the gateway relay send a signed authorization; the transaction hash once it is mined.
 async fn relay_transfer(
     state: &ControlPlaneState,
     gateway: &LedgerClient,
-    payment_id: &str,
+    payment: &PaymentTransaction,
     settle_request: &Value,
 ) -> Result<String, Response> {
     const RETRY: &str =
         "Call submit again to retry; the same authorization is re-sent and cannot pay twice";
+    let payment_id = payment.payment_id.as_str();
     let (status, body) = gateway
-        .settle_chain_authorization(state, settle_request)
+        .settle_chain_authorization(state, settle_request, payee_agent_did(payment))
         .await
         .map_err(|error| {
             payment_error_response(
