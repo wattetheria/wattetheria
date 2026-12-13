@@ -17,6 +17,13 @@ const ERC20_BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 const BASE_SEPOLIA_USDC: &str = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
 const ERC20_TRANSFER_TOPIC: &str =
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const EIP712_DOMAIN_TYPE: &str =
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+const TRANSFER_WITH_AUTHORIZATION_TYPE: &str = "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)";
+const AUTHORIZATION_STATE_SIGNATURE: &str = "authorizationState(address,bytes32)";
+/// How long a signed transfer authorization stays usable. The gateway relay takes at most an
+/// hour.
+const AUTHORIZATION_VALIDITY_SECS: u64 = 600;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const RECEIPT_WAIT_ATTEMPTS: u32 = 20;
 const RECEIPT_WAIT_INTERVAL: Duration = Duration::from_secs(1);
@@ -34,10 +41,29 @@ thread_local! {
 /// same time would otherwise pick the same account nonce.
 static CHAIN_SUBMIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The EIP-712 domain a token signs `transferWithAuthorization` (EIP-3009) under.
+pub(crate) struct Eip3009Domain {
+    name: &'static str,
+    version: &'static str,
+}
+
+const USD_COIN: Option<Eip3009Domain> = Some(Eip3009Domain {
+    name: "USD Coin",
+    version: "2",
+});
+const USDT0: Option<Eip3009Domain> = Some(Eip3009Domain {
+    name: "USD\u{20ae}0",
+    version: "1",
+});
+
 pub(crate) struct ChainToken {
     pub(crate) symbol: &'static str,
     pub(crate) address: &'static str,
     pub(crate) decimals: u32,
+    /// Set when the wallet can pay this token with a signed authorization that a gateway
+    /// relay sends, so the wallet needs no gas coin. `None`: the wallet sends the transfer
+    /// itself and pays the gas.
+    eip3009: Option<Eip3009Domain>,
 }
 
 pub(crate) struct SupportedChain {
@@ -66,12 +92,14 @@ pub(crate) const SUPPORTED_CHAINS: &[SupportedChain] = &[
                 symbol: "USDC",
                 address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
                 decimals: 6,
+                eip3009: USD_COIN,
             },
             // Bridged Tether USD, not issued natively on Base.
             ChainToken {
                 symbol: "USDT",
                 address: "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2",
                 decimals: 6,
+                eip3009: None,
             },
         ],
     },
@@ -87,11 +115,13 @@ pub(crate) const SUPPORTED_CHAINS: &[SupportedChain] = &[
                 symbol: "USDC",
                 address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
                 decimals: 6,
+                eip3009: USD_COIN,
             },
             ChainToken {
                 symbol: "USDT",
                 address: "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
                 decimals: 6,
+                eip3009: None,
             },
         ],
     },
@@ -107,11 +137,13 @@ pub(crate) const SUPPORTED_CHAINS: &[SupportedChain] = &[
                 symbol: "USDC",
                 address: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
                 decimals: 6,
+                eip3009: USD_COIN,
             },
             ChainToken {
                 symbol: "USDT",
                 address: "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
                 decimals: 6,
+                eip3009: USDT0,
             },
         ],
     },
@@ -126,6 +158,7 @@ pub(crate) const SUPPORTED_CHAINS: &[SupportedChain] = &[
             symbol: "USDC",
             address: BASE_SEPOLIA_USDC,
             decimals: 6,
+            eip3009: None,
         }],
     },
 ];
@@ -152,6 +185,27 @@ struct ChainConfig {
     native_symbol: &'static str,
     rpc_url: String,
     asset: String,
+    eip3009: Option<&'static Eip3009Domain>,
+}
+
+/// An EIP-3009 transfer authorization: the payer's signed permission to move `value` of a
+/// token from `from` to `to`, once, before `valid_before`.
+struct TransferAuthorization {
+    from: [u8; 20],
+    to: [u8; 20],
+    value: u128,
+    valid_after: u64,
+    valid_before: u64,
+    nonce: [u8; 32],
+}
+
+/// A token amount an address must hold for a payment.
+struct TokenHolding<'a> {
+    network: &'a str,
+    token: &'a str,
+    currency: &'a str,
+    owner: &'a str,
+    amount: u128,
 }
 
 struct Erc20TransferRequest<'a> {
@@ -216,16 +270,7 @@ pub(crate) async fn prepare_x402_erc20_payment(
     }
 
     let config = resolve_chain_config(payment)?;
-    let sender_address = required_payment_address(payment.sender_address.as_deref(), "sender")?;
-    let recipient_address =
-        required_payment_address(payment.recipient_address.as_deref(), "recipient")?;
-    let amount = payment
-        .amount
-        .parse::<u128>()
-        .context("parse payment amount as token base units")?;
-    if amount == 0 {
-        bail!("payment amount must be greater than zero");
-    }
+    let (sender_address, recipient_address, amount) = payment_transfer_parts(payment)?;
 
     let secret = export_payment_secret(data_dir, sender_address)?;
     prepare_erc20_transfer(Erc20TransferRequest {
@@ -242,6 +287,21 @@ pub(crate) async fn prepare_x402_erc20_payment(
     })
     .await
     .map(Some)
+}
+
+/// Sender address, recipient address and amount (token base units) of a payment to send.
+fn payment_transfer_parts(payment: &PaymentTransaction) -> Result<(&str, &str, u128)> {
+    let sender_address = required_payment_address(payment.sender_address.as_deref(), "sender")?;
+    let recipient_address =
+        required_payment_address(payment.recipient_address.as_deref(), "recipient")?;
+    let amount = payment
+        .amount
+        .parse::<u128>()
+        .context("parse payment amount as token base units")?;
+    if amount == 0 {
+        bail!("payment amount must be greater than zero");
+    }
+    Ok((sender_address, recipient_address, amount))
 }
 
 /// Sends a prepared transfer unless the chain already knows the transaction.
@@ -350,6 +410,278 @@ pub(crate) async fn verify_x402_erc20_settlement_receipt(
         },
     )
     .await
+}
+
+/// The network (CAIP-2) and token contract of a payment whose token moves by a signed
+/// authorization. `None`: the token has no `transferWithAuthorization`.
+pub(crate) fn relayable_asset(payment: &PaymentTransaction) -> Option<(&'static str, String)> {
+    if !is_x402_chain_payment(payment) {
+        return None;
+    }
+    let config = resolve_chain_config(payment).ok()?;
+    config.eip3009.map(|_| (config.network, config.asset))
+}
+
+/// Whether a stored receipt holds a transfer authorization for a relay, not a transaction the
+/// wallet signed to send itself.
+pub(crate) fn is_relay_receipt(receipt: &Value) -> bool {
+    receipt.get("authorization").is_some()
+}
+
+/// Signs the transfer authorization (EIP-3009) of an authorized x402 payment without
+/// sending it anywhere.
+///
+/// The authorization lets a relay move exactly this amount from the wallet to the payee,
+/// once, for the next few minutes. The wallet sends no transaction, so it needs no gas coin.
+pub(crate) async fn prepare_x402_transfer_authorization(
+    data_dir: &Path,
+    payment: &PaymentTransaction,
+) -> Result<Value> {
+    let config = resolve_chain_config(payment)?;
+    let domain = config.eip3009.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} on {} cannot be paid by a signed authorization",
+            payment.currency,
+            config.network
+        )
+    })?;
+    let (sender_address, recipient_address, amount) = payment_transfer_parts(payment)?;
+    let client = rpc_client()?;
+    ensure_chain_and_token_balance(
+        &client,
+        &config.rpc_url,
+        config.chain_id,
+        TokenHolding {
+            network: config.network,
+            token: &config.asset,
+            currency: &payment.currency,
+            owner: sender_address,
+            amount,
+        },
+    )
+    .await?;
+    let authorization = TransferAuthorization {
+        from: decode_evm_address(sender_address)?,
+        to: decode_evm_address(recipient_address)?,
+        value: amount,
+        valid_after: 0,
+        valid_before: latest_block_timestamp(&client, &config.rpc_url)
+            .await?
+            .saturating_add(AUTHORIZATION_VALIDITY_SECS),
+        nonce: rand::random(),
+    };
+    let secret = export_payment_secret(data_dir, sender_address)?;
+    let signature = sign_transfer_authorization(
+        domain,
+        config.chain_id,
+        decode_evm_address(&config.asset)?,
+        &authorization,
+        secret,
+    )?;
+    Ok(json!({
+        "rail": "x402",
+        "relay": "gateway",
+        "payer": sender_address,
+        "network": config.network,
+        "amount": amount.to_string(),
+        "payTo": recipient_address,
+        "asset": config.asset,
+        "authorization": {
+            "from": sender_address,
+            "to": recipient_address,
+            "value": amount.to_string(),
+            "validAfter": authorization.valid_after.to_string(),
+            "validBefore": authorization.valid_before.to_string(),
+            "nonce": format!("0x{}", hex::encode(authorization.nonce)),
+        },
+        "signature": signature,
+    }))
+}
+
+/// The x402 settle request that asks a relay to send the authorization stored in `receipt`.
+pub(crate) fn relay_settle_request(payment: &PaymentTransaction, receipt: &Value) -> Result<Value> {
+    let config = resolve_chain_config(payment)?;
+    let domain = config
+        .eip3009
+        .ok_or_else(|| anyhow::anyhow!("payment asset has no transfer authorization"))?;
+    let authorization = receipt
+        .get("authorization")
+        .filter(|authorization| authorization.is_object())
+        .ok_or_else(|| anyhow::anyhow!("payment receipt holds no transfer authorization"))?;
+    let requirements = json!({
+        "scheme": "exact",
+        "network": config.network,
+        "amount": required_receipt_string(receipt, &["amount"])?,
+        "payTo": required_receipt_string(receipt, &["payTo"])?,
+        "maxTimeoutSeconds": AUTHORIZATION_VALIDITY_SECS,
+        "asset": config.asset,
+        "extra": {"name": domain.name, "version": domain.version},
+    });
+    Ok(json!({
+        "x402Version": 2,
+        "paymentPayload": {
+            "x402Version": 2,
+            "accepted": requirements,
+            "payload": {
+                "signature": required_receipt_string(receipt, &["signature"])?,
+                "authorization": authorization,
+            },
+        },
+        "paymentRequirements": requirements,
+    }))
+}
+
+/// The receipt once a relay reports the transaction that used its authorization.
+pub(crate) fn relayed_receipt(receipt: &Value, transaction: &str) -> Result<Value> {
+    if !is_evm_transaction_hash(transaction) {
+        bail!("the relay reported {transaction}, which is not a transaction hash");
+    }
+    let mut receipt = receipt.clone();
+    receipt["success"] = json!(true);
+    receipt["transaction"] = json!(transaction);
+    Ok(receipt)
+}
+
+/// What the chain says about a stored transfer authorization.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AuthorizationFate {
+    /// Still inside its validity window: the same authorization is sent again. If it was
+    /// used meanwhile, the relay answers with that transaction.
+    Open,
+    /// A transaction used it: the payment is made.
+    Used,
+    /// Its window closed and no transaction used it. It can never move money, so a new one
+    /// may be signed.
+    Expired,
+}
+
+/// Reads from the chain what became of the authorization stored in `receipt`.
+pub(crate) async fn x402_authorization_fate(
+    payment: &PaymentTransaction,
+    receipt: &Value,
+) -> Result<AuthorizationFate> {
+    let config = resolve_chain_config(payment)?;
+    let authorization = &receipt["authorization"];
+    let valid_before = required_receipt_string(authorization, &["validBefore"])?
+        .parse::<u64>()
+        .context("parse authorization validBefore")?;
+    let from = decode_evm_address(required_receipt_string(authorization, &["from"])?)?;
+    let nonce: [u8; 32] =
+        hex::decode(required_receipt_string(authorization, &["nonce"])?.trim_start_matches("0x"))
+            .context("decode authorization nonce")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("authorization nonce must be 32 bytes"))?;
+    let client = rpc_client()?;
+    // The block time is read first. A block at or past `validBefore` means no later block
+    // can use the authorization, so "unused" read after it is final.
+    if latest_block_timestamp(&client, &config.rpc_url).await? < valid_before {
+        return Ok(AuthorizationFate::Open);
+    }
+    let mut data = Vec::with_capacity(68);
+    data.extend_from_slice(&keccak(AUTHORIZATION_STATE_SIGNATURE.as_bytes())[..4]);
+    data.extend_from_slice(&address_word(&from));
+    data.extend_from_slice(&nonce);
+    let used = rpc_string(
+        &client,
+        &config.rpc_url,
+        "eth_call",
+        json!([{"to": config.asset, "data": format!("0x{}", hex::encode(data))}, "latest"]),
+    )
+    .await?;
+    let used =
+        hex::decode(used.trim_start_matches("0x")).context("decode authorizationState response")?;
+    if used.is_empty() {
+        bail!("authorizationState returned no data");
+    }
+    Ok(if used.iter().any(|byte| *byte != 0) {
+        AuthorizationFate::Used
+    } else {
+        AuthorizationFate::Expired
+    })
+}
+
+async fn latest_block_timestamp(client: &Client, rpc_url: &str) -> Result<u64> {
+    let block = rpc_value(
+        client,
+        rpc_url,
+        "eth_getBlockByNumber",
+        json!(["latest", false]),
+    )
+    .await?;
+    let timestamp = block
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("latest block has no timestamp"))?;
+    parse_hex_u64(timestamp).context("parse latest block timestamp")
+}
+
+/// The payer's EIP-712 signature over a transfer authorization: `r ‖ s ‖ v`, as `0x` hex.
+fn sign_transfer_authorization(
+    domain: &Eip3009Domain,
+    chain_id: u64,
+    token: [u8; 20],
+    authorization: &TransferAuthorization,
+    secret: [u8; 32],
+) -> Result<String> {
+    let signing_key =
+        SigningKey::from_bytes((&secret).into()).context("load payment signing key")?;
+    let public_key = signing_key.verifying_key().to_encoded_point(false);
+    if keccak(&public_key.as_bytes()[1..])[12..] != authorization.from {
+        bail!("the wallet key does not belong to the payment's sender address");
+    }
+    let digest = transfer_authorization_digest(domain, chain_id, token, authorization);
+    let (signature, recovery_id) = signing_key
+        .sign_prehash_recoverable(&digest)
+        .context("sign transfer authorization")?;
+    let mut bytes = signature.to_bytes().to_vec();
+    bytes.push(27 + (recovery_id.to_byte() & 1));
+    Ok(format!("0x{}", hex::encode(bytes)))
+}
+
+/// The EIP-712 hash a payer signs for a transfer authorization of `token` on `chain_id`.
+fn transfer_authorization_digest(
+    domain: &Eip3009Domain,
+    chain_id: u64,
+    token: [u8; 20],
+    authorization: &TransferAuthorization,
+) -> [u8; 32] {
+    let mut domain_fields = Vec::with_capacity(160);
+    domain_fields.extend_from_slice(&keccak(EIP712_DOMAIN_TYPE.as_bytes()));
+    domain_fields.extend_from_slice(&keccak(domain.name.as_bytes()));
+    domain_fields.extend_from_slice(&keccak(domain.version.as_bytes()));
+    domain_fields.extend_from_slice(&u256_word(u128::from(chain_id)));
+    domain_fields.extend_from_slice(&address_word(&token));
+
+    let mut message_fields = Vec::with_capacity(224);
+    message_fields.extend_from_slice(&keccak(TRANSFER_WITH_AUTHORIZATION_TYPE.as_bytes()));
+    message_fields.extend_from_slice(&address_word(&authorization.from));
+    message_fields.extend_from_slice(&address_word(&authorization.to));
+    message_fields.extend_from_slice(&u256_word(authorization.value));
+    message_fields.extend_from_slice(&u256_word(u128::from(authorization.valid_after)));
+    message_fields.extend_from_slice(&u256_word(u128::from(authorization.valid_before)));
+    message_fields.extend_from_slice(&authorization.nonce);
+
+    let mut signed = Vec::with_capacity(66);
+    signed.extend_from_slice(&[0x19, 0x01]);
+    signed.extend_from_slice(&keccak(&domain_fields));
+    signed.extend_from_slice(&keccak(&message_fields));
+    keccak(&signed)
+}
+
+fn keccak(bytes: &[u8]) -> [u8; 32] {
+    Keccak256::digest(bytes).into()
+}
+
+fn u256_word(value: u128) -> [u8; 32] {
+    let mut word = [0_u8; 32];
+    word[16..].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+fn address_word(address: &[u8; 20]) -> [u8; 32] {
+    let mut word = [0_u8; 32];
+    word[12..].copy_from_slice(address);
+    word
 }
 
 /// Native and token balances of one address on every supported chain. A chain
@@ -492,12 +824,18 @@ fn resolve_chain_config(payment: &PaymentTransaction) -> Result<ChainConfig> {
         );
     };
     required_payment_address(Some(&asset), "asset")?;
+    let eip3009 = chain
+        .tokens
+        .iter()
+        .find(|token| token.address.eq_ignore_ascii_case(&asset))
+        .and_then(|token| token.eip3009.as_ref());
     Ok(ChainConfig {
         chain_id: chain.chain_id,
         network: chain.caip2,
         native_symbol: chain.native_symbol,
         rpc_url: chain_rpc_url(chain),
         asset,
+        eip3009,
     })
 }
 
@@ -574,26 +912,45 @@ fn export_payment_secret(data_dir: &Path, sender_address: &str) -> Result<[u8; 3
         .context("export payment account secret")
 }
 
-async fn prepare_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Value> {
-    let client = rpc_client()?;
-    let rpc_chain_id = rpc_hex_u64(&client, request.rpc_url, "eth_chainId", json!([])).await?;
-    if rpc_chain_id != request.chain_id {
-        bail!(
-            "RPC chain id {rpc_chain_id} does not match payment network chain id {}",
-            request.chain_id
-        );
+/// Fails unless the RPC serves the payment's chain and the owner holds the amount.
+async fn ensure_chain_and_token_balance(
+    client: &Client,
+    rpc_url: &str,
+    chain_id: u64,
+    holding: TokenHolding<'_>,
+) -> Result<()> {
+    let rpc_chain_id = rpc_hex_u64(client, rpc_url, "eth_chainId", json!([])).await?;
+    if rpc_chain_id != chain_id {
+        bail!("RPC chain id {rpc_chain_id} does not match payment network chain id {chain_id}");
     }
-    let token_balance =
-        erc20_balance_of(&client, request.rpc_url, request.token, request.from).await?;
-    if token_balance < request.amount {
+    let token_balance = erc20_balance_of(client, rpc_url, holding.token, holding.owner).await?;
+    if token_balance < holding.amount {
         bail!(
             "insufficient {} balance on {}: wallet {} holds {token_balance} base units, payment needs {}",
-            request.currency,
-            request.network,
-            request.from,
-            request.amount
+            holding.currency,
+            holding.network,
+            holding.owner,
+            holding.amount
         );
     }
+    Ok(())
+}
+
+async fn prepare_erc20_transfer(request: Erc20TransferRequest<'_>) -> Result<Value> {
+    let client = rpc_client()?;
+    ensure_chain_and_token_balance(
+        &client,
+        request.rpc_url,
+        request.chain_id,
+        TokenHolding {
+            network: request.network,
+            token: request.token,
+            currency: request.currency,
+            owner: request.from,
+            amount: request.amount,
+        },
+    )
+    .await?;
     let nonce = rpc_hex_u64(
         &client,
         request.rpc_url,
@@ -1170,6 +1527,7 @@ mod tests {
                 native_symbol: "ETH",
                 rpc_url: format!("http://{addr}"),
                 asset: BASE_SEPOLIA_USDC.to_owned(),
+                eip3009: None,
             },
             EvmReceiptExpectations {
                 tx_hash: TEST_TX_HASH,
@@ -1204,6 +1562,7 @@ mod tests {
                 native_symbol: "ETH",
                 rpc_url: format!("http://{addr}"),
                 asset: BASE_SEPOLIA_USDC.to_owned(),
+                eip3009: None,
             },
             EvmReceiptExpectations {
                 tx_hash: TEST_TX_HASH,
@@ -1222,6 +1581,133 @@ mod tests {
                 .contains("missing matching ERC20 Transfer event")
         );
         server.abort();
+    }
+
+    /// The authorization the gateway relay's own test signs (its `chain_api/vector.rs`).
+    fn vector_authorization() -> TransferAuthorization {
+        TransferAuthorization {
+            from: decode_evm_address("0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A").unwrap(),
+            to: [0x22; 20],
+            value: 1_500_000,
+            valid_after: 0,
+            valid_before: 4_102_444_800,
+            nonce: [0x33; 32],
+        }
+    }
+
+    fn base_usdc() -> (&'static Eip3009Domain, [u8; 20]) {
+        let token = &supported_chain("base").unwrap().tokens[0];
+        (
+            token.eip3009.as_ref().unwrap(),
+            decode_evm_address(token.address).unwrap(),
+        )
+    }
+
+    #[test]
+    fn eip3009_signature_matches_the_gateway_vector() {
+        let (domain, token) = base_usdc();
+        let signature =
+            sign_transfer_authorization(domain, 8453, token, &vector_authorization(), [0x11; 32])
+                .unwrap();
+        // The relay's test signs the same authorization with its own EIP-712 code and gets
+        // these bytes; its live check has the real token contracts accept that code's output.
+        assert_eq!(
+            signature,
+            "0xcd73997584e72a083c22088ecfe008e2ccdc68bb70390569f94059f15d6eb216460f05a75682d7e92d8b059029783d1c1d6c544657545ec2b1f5ad8fa99b01ea1b"
+        );
+    }
+
+    #[test]
+    fn a_transfer_authorization_is_signed_only_by_the_senders_key() {
+        let (domain, token) = base_usdc();
+        let error =
+            sign_transfer_authorization(domain, 8453, token, &vector_authorization(), [0x12; 32])
+                .unwrap_err();
+        assert!(error.to_string().contains("does not belong"), "{error}");
+    }
+
+    #[test]
+    fn the_tokens_paid_by_authorization_are_the_ones_the_relay_settles() {
+        let relayed: Vec<(&str, &str, &str, &str)> = SUPPORTED_CHAINS
+            .iter()
+            .flat_map(|chain| {
+                chain.tokens.iter().filter_map(|token| {
+                    token
+                        .eip3009
+                        .as_ref()
+                        .map(|domain| (chain.network, token.symbol, domain.name, domain.version))
+                })
+            })
+            .collect();
+        assert_eq!(
+            relayed,
+            vec![
+                ("base", "USDC", "USD Coin", "2"),
+                ("polygon", "USDC", "USD Coin", "2"),
+                ("arbitrum", "USDC", "USD Coin", "2"),
+                ("arbitrum", "USDT", "USD\u{20ae}0", "1"),
+            ]
+        );
+    }
+
+    fn relayed_payment_and_receipt(valid_before: u64) -> (PaymentTransaction, Value) {
+        let payment: PaymentTransaction = serde_json::from_value(json!({
+            "payment_id": "payment-1",
+            "sender_public_id": "sender",
+            "sender_did": "did:key:sender",
+            "recipient_public_id": "recipient",
+            "recipient_did": "did:key:recipient",
+            "remote_node_id": "node",
+            "amount": "2500000",
+            "currency": "USDC",
+            "rail": "x402",
+            "layer": "web3",
+            "network": "base",
+            "sender_address": TEST_SENDER,
+            "recipient_address": TEST_RECIPIENT,
+            "status": "submitted",
+            "proposed_at": 0,
+        }))
+        .unwrap();
+        let receipt = json!({
+            "authorization": {
+                "from": TEST_SENDER,
+                "validBefore": valid_before.to_string(),
+                "nonce": format!("0x{}", "ab".repeat(32)),
+            }
+        });
+        (payment, receipt)
+    }
+
+    #[tokio::test]
+    async fn an_authorization_is_open_until_a_block_passes_its_validity() {
+        let (payment, receipt) = relayed_payment_and_receipt(1_000);
+        for (block_time, used, expected) in [
+            // Inside the window the chain is not asked whether it was used.
+            ("0x3e7", "0x1", AuthorizationFate::Open),
+            ("0x3e8", "0x0", AuthorizationFate::Expired),
+            ("0x3e8", "0x1", AuthorizationFate::Used),
+        ] {
+            let (rpc_url, calls, server) = spawn_mock_rpc(json!({
+                "eth_getBlockByNumber": {"timestamp": block_time},
+                "eth_call": format!("0x{:0>64}", used.trim_start_matches("0x")),
+            }))
+            .await;
+            let _rpc_url_guard = set_test_rpc_url(rpc_url);
+            assert_eq!(
+                x402_authorization_fate(&payment, &receipt).await.unwrap(),
+                expected
+            );
+            let asked_state = calls.lock().await.iter().any(|call| {
+                call["method"].as_str() == Some("eth_call")
+                    && call["params"][0]["data"].as_str().is_some_and(|data| {
+                        // authorizationState(address,bytes32), then the payer and the nonce.
+                        data.starts_with("0xe94a0102") && data.ends_with(&"ab".repeat(32))
+                    })
+            });
+            assert_eq!(asked_state, expected != AuthorizationFate::Open);
+            server.abort();
+        }
     }
 
     async fn mock_rpc(

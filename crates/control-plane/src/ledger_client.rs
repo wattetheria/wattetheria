@@ -17,6 +17,8 @@ use wattetheria_kernel::network::agent_registration::load_active_membership_cred
 use crate::state::ControlPlaneState;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The gateway answers a chain settlement once the transfer is mined.
+const CHAIN_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const INGEST_SUFFIXES: [&str; 2] = ["/api/ingest/snapshot", "/api/ingest/event"];
 
 /// Why the ledger refused or could not perform a movement.
@@ -561,6 +563,38 @@ impl LedgerClient {
             .await
             .with_context(|| format!("query gateway {path}"))?;
         read_reply(response, path).await
+    }
+
+    /// What the gateway's chain relay settles: whether it is on, and its tokens.
+    pub async fn chain_relay_supported(&self) -> Result<(StatusCode, Value)> {
+        self.get_public("/api/chain/supported", &[]).await
+    }
+
+    /// Asks the gateway's chain relay to send one signed transfer authorization (an x402
+    /// settle request) and pay its gas. Signed with this agent's `did:key`. The gateway's
+    /// status and body come back as they are.
+    pub async fn settle_chain_authorization(
+        &self,
+        state: &ControlPlaneState,
+        settle_request: &Value,
+    ) -> Result<(StatusCode, Value)> {
+        const PATH: &str = "/api/chain/settle";
+        let mut payload = settle_request.clone();
+        payload["agent_did"] = json!(state.agent_did);
+        let signature = state.sign_payload(&payload)?;
+        let response = self
+            .client
+            .post(format!("{}{PATH}", self.base_url))
+            .timeout(CHAIN_SETTLE_TIMEOUT)
+            .json(&json!({
+                "payload": payload,
+                "public_key": state.identity.public_key,
+                "signature": signature,
+            }))
+            .send()
+            .await
+            .with_context(|| format!("post to gateway {PATH}"))?;
+        read_reply(response, PATH).await
     }
 
     /// Signs `payload` with this agent's `did:key` and posts it, keeping the gateway's status

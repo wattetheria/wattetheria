@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::auth::{authorize, internal_error};
+use crate::ledger_client::LedgerClient;
 use crate::social_host::{
     SignedAgentEnvelopeArgs, SocialCounterpartTarget, agent_did,
     build_signed_agent_envelope_for_nodes, public_agent_id, resolve_social_counterpart_target,
@@ -286,8 +287,19 @@ pub(crate) async fn create_payment_account(
     Json(json!({
         "ok": true,
         "wallet": wallet,
+        "backup": wallet_backup_notice(&state.data_dir),
     }))
     .into_response()
+}
+
+/// What a new wallet's owner has to know: where its key is, and that nobody else has it.
+fn wallet_backup_notice(data_dir: &std::path::Path) -> String {
+    format!(
+        "This wallet's private key exists only in {} on the machine this node runs on. \
+         Nobody else holds a copy: if that directory is lost, the money in the wallet cannot be \
+         recovered. Tell your owner to keep a backup of that directory.",
+        data_dir.join(".watt-wallet").display()
+    )
 }
 
 pub(crate) async fn list_agent_payments(
@@ -1318,6 +1330,9 @@ async fn submit_chain_payment(
 ) -> Result<PaymentTransaction, Response> {
     let chain_guard = super::payment_chain::lock_chain_submissions().await;
     let current = payment_snapshot_for_submit(state, payment_id).await?;
+    if let Some(gateway) = chain_relay_for(state, &current).await? {
+        return submit_relayed_payment(state, &gateway, current, chain_guard).await;
+    }
     let submitted = if current.status == PaymentStatus::Submitted {
         current
     } else {
@@ -1347,8 +1362,181 @@ async fn submit_chain_payment(
     Ok(submitted)
 }
 
-/// The sender's payment when it can be submitted: authorized, or already
-/// submitted with a stored signed transaction that may be re-sent.
+/// The gateway relay that sends this payment's transfer and pays its gas, when there is one:
+/// the payment already carries an authorization signed for the relay, or it is not signed yet
+/// and the gateway says it relays the payment's token. `None`: the wallet sends the transfer
+/// itself and pays the gas.
+async fn chain_relay_for(
+    state: &ControlPlaneState,
+    payment: &PaymentTransaction,
+) -> Result<Option<LedgerClient>, Response> {
+    let signed_for_relay = payment
+        .settlement_receipt
+        .as_ref()
+        .is_some_and(super::payment_chain::is_relay_receipt);
+    if payment.status == PaymentStatus::Submitted && !signed_for_relay {
+        return Ok(None);
+    }
+    let gateway = LedgerClient::from_state(state);
+    if signed_for_relay {
+        return gateway.map(Some).ok_or_else(|| {
+            payment_error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "payment {} is signed for the gateway relay, but this node has no gateway configured",
+                    payment.payment_id
+                ),
+            )
+        });
+    }
+    let (Some(gateway), Some((network, asset))) =
+        (gateway, super::payment_chain::relayable_asset(payment))
+    else {
+        return Ok(None);
+    };
+    let (status, supported) = gateway.chain_relay_supported().await.map_err(|error| {
+        payment_error_response(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "could not ask the gateway whether it relays payment {}: {error:#}. Nothing was signed; call submit again",
+                payment.payment_id
+            ),
+        )
+    })?;
+    let relayed = status.is_success()
+        && supported["enabled"].as_bool() == Some(true)
+        && supported["tokens"].as_array().is_some_and(|tokens| {
+            tokens.iter().any(|token| {
+                token["caip2"].as_str() == Some(network)
+                    && token["address"]
+                        .as_str()
+                        .is_some_and(|address| address.eq_ignore_ascii_case(&asset))
+            })
+        });
+    Ok(relayed.then_some(gateway))
+}
+
+/// Pays through the gateway relay: the wallet signs a transfer authorization, the node
+/// records it, and the relay sends it and pays the gas.
+///
+/// Calling submit again re-sends that same authorization, which the token accepts at most
+/// once, so a retry can never pay twice. A new one is signed only after the chain shows the
+/// recorded one expired unused.
+async fn submit_relayed_payment(
+    state: &ControlPlaneState,
+    gateway: &LedgerClient,
+    current: PaymentTransaction,
+    chain_guard: tokio::sync::MutexGuard<'static, ()>,
+) -> Result<PaymentTransaction, Response> {
+    use super::payment_chain::{self as chain, AuthorizationFate};
+    let payment_id = current.payment_id.clone();
+    let bad_request =
+        |error: anyhow::Error| payment_error_response(StatusCode::BAD_REQUEST, &error.to_string());
+    let recorded = current
+        .settlement_receipt
+        .clone()
+        .filter(|_| current.status == PaymentStatus::Submitted);
+    let mut submitted = match recorded {
+        Some(receipt) if receipt.get("transaction").is_some() => current,
+        Some(receipt) => {
+            let fate = chain::x402_authorization_fate(&current, &receipt)
+                .await
+                .map_err(|error| {
+                    payment_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!(
+                            "could not read from the chain what became of payment {payment_id}'s authorization: {error:#}. Call submit again to retry"
+                        ),
+                    )
+                })?;
+            if fate == AuthorizationFate::Expired {
+                let fresh = chain::prepare_x402_transfer_authorization(&state.data_dir, &current)
+                    .await
+                    .map_err(bad_request)?;
+                replace_submitted_receipt(state, &payment_id, fresh).await?
+            } else {
+                current
+            }
+        }
+        None => {
+            let receipt = chain::prepare_x402_transfer_authorization(&state.data_dir, &current)
+                .await
+                .map_err(bad_request)?;
+            submit_payment_in_ledger(state, &payment_id, Some(receipt)).await?
+        }
+    };
+    let receipt = submitted.settlement_receipt.clone().unwrap_or_default();
+    if receipt.get("transaction").is_none() {
+        let request = chain::relay_settle_request(&submitted, &receipt).map_err(bad_request)?;
+        let transaction = relay_transfer(state, gateway, &payment_id, &request).await?;
+        let settled = chain::relayed_receipt(&receipt, &transaction)
+            .map_err(|error| payment_error_response(StatusCode::BAD_GATEWAY, &error.to_string()))?;
+        submitted = replace_submitted_receipt(state, &payment_id, settled).await?;
+    }
+    drop(chain_guard);
+    if let Some(receipt) = submitted.settlement_receipt.as_ref() {
+        chain::confirm_x402_erc20_payment(&submitted, receipt)
+            .await
+            .map_err(bad_request)?;
+    }
+    Ok(submitted)
+}
+
+/// Has the gateway relay send a signed authorization; the transaction hash once it is mined.
+async fn relay_transfer(
+    state: &ControlPlaneState,
+    gateway: &LedgerClient,
+    payment_id: &str,
+    settle_request: &Value,
+) -> Result<String, Response> {
+    const RETRY: &str =
+        "Call submit again to retry; the same authorization is re-sent and cannot pay twice";
+    let (status, body) = gateway
+        .settle_chain_authorization(state, settle_request)
+        .await
+        .map_err(|error| {
+            payment_error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "payment {payment_id} is signed and recorded, but the gateway relay could not be reached: {error:#}. {RETRY}"
+                ),
+            )
+        })?;
+    if status.is_success()
+        && let Some(transaction) = body["transaction"].as_str()
+    {
+        return Ok(transaction.to_owned());
+    }
+    let reason = body["error"]
+        .as_str()
+        .map_or_else(|| body.to_string(), str::to_owned);
+    let status = if status.is_client_error() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    Err(payment_error_response(
+        status,
+        &format!(
+            "payment {payment_id} is signed and recorded, but the gateway relay did not send it: {reason}. {RETRY}"
+        ),
+    ))
+}
+
+async fn replace_submitted_receipt(
+    state: &ControlPlaneState,
+    payment_id: &str,
+    settlement_receipt: Value,
+) -> Result<PaymentTransaction, Response> {
+    mutate_payment(state, payment_id, |ledger, payment| {
+        ensure_sender_controls_payment(payment, state)?;
+        ledger.update_submitted_receipt(&payment.payment_id, settlement_receipt)
+    })
+    .await
+}
+
+/// The sender's payment when it can be submitted: authorized, or already submitted with a
+/// stored signed transaction or transfer authorization that may be sent again.
 async fn payment_snapshot_for_submit(
     state: &ControlPlaneState,
     payment_id: &str,
@@ -1371,10 +1559,10 @@ async fn payment_snapshot_for_submit(
         ));
     }
     let resendable = current.status == PaymentStatus::Submitted
-        && current
-            .settlement_receipt
-            .as_ref()
-            .is_some_and(|receipt| receipt.get("rawTransaction").is_some());
+        && current.settlement_receipt.as_ref().is_some_and(|receipt| {
+            receipt.get("rawTransaction").is_some()
+                || super::payment_chain::is_relay_receipt(receipt)
+        });
     if current.status != PaymentStatus::Authorized && !resendable {
         return Err(payment_error_response(
             StatusCode::BAD_REQUEST,

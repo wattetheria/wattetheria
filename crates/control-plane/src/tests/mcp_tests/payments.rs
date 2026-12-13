@@ -904,10 +904,18 @@ async fn call_tool(app: &Router, token: &str, name: &str, arguments: Value) -> V
 
 #[tokio::test]
 async fn mcp_chain_wallet_tools_create_list_change_and_archive_wallets() {
-    let (_dir, app, token, _policy, _state) = build_test_app(100);
+    let (dir, app, token, _policy, _state) = build_test_app(100);
 
     let first = call_tool(&app, &token, "create_chain_wallet", json!({})).await;
     assert_eq!(first["isError"].as_bool(), Some(false), "{first}");
+    // The answer says where the key is kept, so the owner can back it up.
+    let backup = first["structuredContent"]["backup"].as_str().unwrap();
+    let wallet_dir = dir.path().join(".watt-wallet");
+    assert!(wallet_dir.join("keystore.json").exists());
+    assert!(
+        backup.contains(&wallet_dir.display().to_string()) && backup.contains("backup"),
+        "{backup}"
+    );
     let first_address = first["structuredContent"]["wallet"]["address"]
         .as_str()
         .unwrap()

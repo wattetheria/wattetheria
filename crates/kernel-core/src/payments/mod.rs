@@ -530,6 +530,29 @@ impl PaymentLedger {
         Ok(transaction.clone())
     }
 
+    /// Replaces the receipt of a submitted payment, for a rail that learns its transaction
+    /// only after the payment is recorded as submitted.
+    pub fn update_submitted_receipt(
+        &mut self,
+        payment_id: &str,
+        settlement_receipt: Value,
+    ) -> Result<PaymentTransaction> {
+        let transaction = self
+            .payments
+            .get_mut(payment_id)
+            .ok_or_else(|| anyhow::anyhow!("payment not found: {payment_id}"))?;
+
+        if transaction.status != PaymentStatus::Submitted {
+            bail!(
+                "payment {payment_id} is not in submitted state (current: {:?})",
+                transaction.status
+            );
+        }
+
+        transaction.settlement_receipt = Some(settlement_receipt);
+        Ok(transaction.clone())
+    }
+
     /// Settle a submitted payment with a receipt from the settlement rail.
     pub fn settle(&mut self, request: SettlePaymentRequest) -> Result<PaymentTransaction> {
         let transaction = self
