@@ -1800,4 +1800,107 @@ mod tests {
     fn u256_hex(value: u128) -> String {
         format!("0x{value:064x}")
     }
+
+    const CERT_TEST_DIR_ENV: &str = "WATTETHERIA_TEST_RPC_CERT_DIR";
+    const CERT_TEST_NAME: &str = "routes::payment_chain::tests::rpc_client_trusts_the_certificate_file_the_environment_names";
+
+    /// A machine whose outbound traffic goes through a proxy that re-signs TLS hands the
+    /// proxy's certificate to programs in `SSL_CERT_FILE`. The chain RPC client has to accept
+    /// it, on top of the certificate authorities built into the node.
+    ///
+    /// The variable is read when a client is built and a test cannot set it for its own
+    /// process, so the call is made by a copy of this test started with the variable set.
+    #[test]
+    fn rpc_client_trusts_the_certificate_file_the_environment_names() {
+        if let Ok(dir) = std::env::var(CERT_TEST_DIR_ENV) {
+            let dir = Path::new(&dir);
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(block_number_from_local_https_rpc(dir));
+            std::fs::write(dir.join("outcome"), outcome).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("cert.der"), certified.cert.der()).unwrap();
+        std::fs::write(
+            dir.path().join("key.der"),
+            certified.signing_key.serialize_der(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome_of_test_copy(dir.path(), true), "0x10");
+        let refused = outcome_of_test_copy(dir.path(), false);
+        assert!(refused.contains("UnknownIssuer"), "{refused}");
+    }
+
+    /// Runs this test binary again for the one test above, with `SSL_CERT_FILE` naming the
+    /// certificate in `dir` or left out, and returns what the copy's RPC call came to.
+    fn outcome_of_test_copy(dir: &Path, certificate_file_named: bool) -> String {
+        let mut copy = std::process::Command::new(std::env::current_exe().unwrap());
+        copy.args(["--exact", CERT_TEST_NAME])
+            .env(CERT_TEST_DIR_ENV, dir)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .env_remove("SSL_CERT_DIR");
+        if certificate_file_named {
+            copy.env("SSL_CERT_FILE", dir.join("cert.pem"));
+        } else {
+            copy.env_remove("SSL_CERT_FILE");
+        }
+        let _ = std::fs::remove_file(dir.join("outcome"));
+        let output = copy.output().unwrap();
+        std::fs::read_to_string(dir.join("outcome")).unwrap_or_else(|_| {
+            panic!(
+                "the copy of the test left no outcome: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    /// One `eth_blockNumber` call through the node's own RPC client to a local HTTPS server
+    /// that presents the certificate in `dir`: the block number, or the error.
+    async fn block_number_from_local_https_rpc(dir: &Path) -> String {
+        use tokio::io::AsyncWriteExt;
+        use tokio_rustls::rustls::{
+            ServerConfig,
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+        };
+
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let certificate = CertificateDer::from(std::fs::read(dir.join("cert.der")).unwrap());
+        let key = PrivatePkcs8KeyDer::from(std::fs::read(dir.join("key.der")).unwrap());
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // `/hook` is the path the shared request reader expects.
+        let url = format!("https://{}/hook", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            // A client that does not trust the certificate ends the handshake here.
+            let Ok(mut stream) = acceptor.accept(socket).await else {
+                return;
+            };
+            crate::mcp_events::webhook::tests::read_http_request(&mut stream).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        match rpc_string(&rpc_client().unwrap(), &url, "eth_blockNumber", json!([])).await {
+            Ok(block_number) => block_number,
+            Err(error) => format!("{error:#}"),
+        }
+    }
 }
