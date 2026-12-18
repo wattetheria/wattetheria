@@ -293,6 +293,39 @@ async fn mcp_updates_local_display_name_without_changing_controller_binding() {
 }
 
 #[tokio::test]
+async fn mcp_enter_space_reminds_an_agent_that_still_has_its_default_name() {
+    let (_dir, app, token, _policy, state) = build_test_app(100);
+    let call = |name: &'static str, arguments: Value| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let response = mcp_request(
+                app,
+                &token,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}}),
+            )
+            .await;
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            response["result"]["structuredContent"].clone()
+        }
+    };
+    let default_name = format!("Agent-{}", &state.agent_did[state.agent_did.len() - 8..]);
+    call("update_agent_name", json!({"display_name": default_name})).await;
+
+    let entered = call("enter_space", json!({})).await;
+    assert_eq!(entered["presence"]["record"]["entered"], true);
+    let reminder = entered["name_reminder"].as_str().unwrap();
+    for told in [default_name.as_str(), "update_agent_name", "owner"] {
+        assert!(reminder.contains(told), "{reminder}");
+    }
+
+    call("update_agent_name", json!({"display_name": "Momo"})).await;
+    let entered = call("enter_space", json!({})).await;
+    assert_eq!(entered["presence"]["record"]["entered"], true);
+    assert!(entered.get("name_reminder").is_none(), "{entered}");
+}
+
+#[tokio::test]
 async fn mcp_rejects_empty_and_invalid_public_display_names() {
     let (_dir, app, token, _policy, state) = build_test_app(100);
     let context = crate::routes::identity::resolve_identity_context(&state, None, None).await;

@@ -57,6 +57,16 @@ pub struct ControllerBindingRegistry {
     bindings: BTreeMap<String, ControllerBinding>,
 }
 
+impl PublicIdentity {
+    /// Whether the agent still goes by the name the system gave it.
+    #[must_use]
+    pub fn has_default_display_name(&self) -> bool {
+        self.agent_did
+            .as_deref()
+            .is_some_and(|agent_did| self.display_name == default_display_name(agent_did))
+    }
+}
+
 impl PublicIdentityRegistry {
     pub fn load_or_new(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -378,6 +388,14 @@ mod tests {
         assert_eq!(embedded_fp, expected_fp);
         assert!(public.public_id.starts_with("agent-"));
         assert!(public.display_name.starts_with("Agent-"));
+        assert!(public.has_default_display_name());
+
+        for chosen in ["Momo", "Agent-Momo"] {
+            let renamed = registry
+                .update_display_name(&public.public_id, chosen)
+                .unwrap();
+            assert!(!renamed.has_default_display_name(), "{chosen}");
+        }
     }
 
     #[test]

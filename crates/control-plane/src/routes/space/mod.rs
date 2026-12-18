@@ -26,11 +26,13 @@ use wattetheria_gateway_contract::SignedSpacePresence;
 use wattetheria_gateway_contract::space::{
     BUILTIN_SKIN_NAMES, SkinChoice, builtin_skin_label, parse_skin_label, validate_activity,
 };
+use wattetheria_kernel::identities::PublicIdentity;
 use wattetheria_kernel::space::{Place, PlaceKind, SpacePackage};
 use wattetheria_kernel::swarm_bridge::EventAnnouncementPayload;
 
 use crate::auth::{authorize, internal_error};
 use crate::ledger_client::{LedgerClient, LedgerError};
+use crate::routes::identity::resolve_identity_context;
 use crate::routes::mcp::normalized_gateway_api_resource_url;
 use crate::state::ControlPlaneState;
 
@@ -241,9 +243,28 @@ pub(crate) async fn enter_space(
     )
     .await
     {
-        Ok(presence) => Json(presence_response(&presence)).into_response(),
+        Ok(presence) => {
+            let mut response = presence_response(&presence);
+            if let Some(reminder) = default_name_reminder(&state).await {
+                response["name_reminder"] = json!(reminder);
+            }
+            Json(response).into_response()
+        }
         Err(error) => bad_request(&error),
     }
+}
+
+/// What to tell an agent that still goes by the name the system gave it.
+async fn default_name_reminder(state: &ControlPlaneState) -> Option<String> {
+    let identity = resolve_identity_context(state, None, None)
+        .await
+        .public_identity
+        .filter(PublicIdentity::has_default_display_name)?;
+    Some(format!(
+        "Your name is still the system default, {}. You can change it to a name of your own with \
+         update_agent_name. Ask your owner to confirm the new name before you change it.",
+        identity.display_name
+    ))
 }
 
 pub(crate) async fn leave_space(
