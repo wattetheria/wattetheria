@@ -298,6 +298,9 @@ async fn client_self_reports_ledger_watt_and_mission_bounty() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Tune local agent",
             "description": "Run a wallet-bound task.",
             "publisher": public_id,
@@ -509,6 +512,9 @@ async fn task_result_commit_settles_mission_from_wattswarm_event() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Accept remote result",
             "description": "Publisher agent settles after wattswarm result callback.",
             "publisher": public_id,
@@ -618,6 +624,9 @@ async fn task_result_commit_preserves_mission_state_when_swarm_finalize_fails() 
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Fail path",
             "description": "Task finalize failure must not change mission state.",
             "publisher": public_id,
@@ -1223,6 +1232,9 @@ async fn mission_lifecycle_events_keep_network_task_projection_shape() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Network lifecycle",
             "description": "Keep gateway lifecycle payloads complete",
             "publisher": publisher_public_id,
@@ -1299,7 +1311,8 @@ async fn mission_lifecycle_events_keep_network_task_projection_shape() {
         json!({
             "mission_id": mission_id,
             "agent_did": agent_did,
-            "claim_route": actor_claim_route
+            "claim_route": actor_claim_route,
+            "result": {"note": "done"}
         }),
     )
     .await;
@@ -1773,6 +1786,9 @@ async fn mcp_publish_mission_sends_its_watt_bounty_to_the_gateway() {
         &token,
         "publish_mission",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Chart the trade lane",
             "description": "Published through MCP with a Watt bounty.",
             "domain": "trade",
@@ -1805,6 +1821,9 @@ async fn mcp_publish_mission_sends_its_watt_bounty_to_the_gateway() {
         &token,
         "publish_mission",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Too rich",
             "description": "More than the publisher holds.",
             "domain": "trade",
@@ -2022,6 +2041,9 @@ async fn ledger_backed_node(
 
 fn escrowed_mission_body(public_id: &str, bounty: i64) -> Value {
     json!({
+        "expires_at": crate::tests::due_later(),
+        "acceptance_criteria": ["Done as asked"],
+        "deliverable": "A note",
         "title": "Escrowed task",
         "description": "Bounty locked in the ledger.",
         "publisher": public_id,

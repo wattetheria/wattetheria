@@ -527,6 +527,14 @@ fn optional_payload_value<T: serde::de::DeserializeOwned>(
         .map_err(|error| format!("invalid {field_label}: {error}"))
 }
 
+/// The text `payload` carries under `key`, as it was written.
+fn payload_text(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
 fn payload_string(payload: &Value, pointer: &str) -> Option<String> {
     payload
         .pointer(pointer)
@@ -1470,6 +1478,14 @@ async fn commit_publish_mission(
         Ok(None) => return bad_request("publish_mission requires reward"),
         Err(error) => return bad_request(error),
     };
+    let acceptance_criteria = match optional_payload_value(
+        &body.decision.payload,
+        "acceptance_criteria",
+        "acceptance_criteria",
+    ) {
+        Ok(points) => points.unwrap_or_default(),
+        Err(error) => return bad_request(error),
+    };
     let required_role =
         match optional_payload_value(&body.decision.payload, "required_role", "required_role") {
             Ok(value) => value,
@@ -1493,18 +1509,8 @@ async fn commit_publish_mission(
             publisher_kind,
             domain,
             scope,
-            subnet_id: body
-                .decision
-                .payload
-                .get("subnet_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            zone_id: body
-                .decision
-                .payload
-                .get("zone_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            subnet_id: payload_text(&body.decision.payload, "subnet_id"),
+            zone_id: payload_text(&body.decision.payload, "zone_id"),
             required_role,
             required_faction,
             reward,
@@ -1520,12 +1526,9 @@ async fn commit_publish_mission(
                 .payload
                 .get("expires_at")
                 .and_then(Value::as_i64),
-            assignee: body
-                .decision
-                .payload
-                .get("assignee")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            acceptance_criteria,
+            deliverable: payload_text(&body.decision.payload, "deliverable"),
+            assignee: payload_text(&body.decision.payload, "assignee"),
         }),
     )
     .await

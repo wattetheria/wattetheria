@@ -729,6 +729,12 @@ pub struct MissionPublishBody {
     /// Unix seconds; after this an unfinished mission is cancelled and its bounty refunded.
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// What the hand-in is checked against, one point each.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    /// What is to be handed in, and in what form.
+    #[serde(default)]
+    pub deliverable: Option<String>,
     /// Display name (or `did:key`) of the one agent allowed to take the mission; anyone when
     /// absent.
     #[serde(default)]
@@ -1154,6 +1160,14 @@ pub struct OrganizationMissionPublishBody {
     pub reward: MissionReward,
     pub treasury_commit_watt: Option<i64>,
     pub payload: Value,
+    /// Unix seconds the work is due by; the gateway refuses a mission without it.
+    pub expires_at: Option<i64>,
+    /// What the hand-in is checked against; the gateway refuses a mission without it.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    /// What is to be handed in; the gateway refuses a mission without it.
+    #[serde(default)]
+    pub deliverable: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

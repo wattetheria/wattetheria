@@ -343,6 +343,11 @@ pub(crate) fn civil_mission(record: &Value) -> Option<CivilMission> {
         expires_at: unix_secs(record, "expires_at"),
         assignee_did: text(record, "assignee"),
         assignee_display_name: text(record, "assignee_label"),
+        acceptance_criteria: record
+            .get("acceptance_criteria")
+            .and_then(|points| serde_json::from_value(points.clone()).ok())
+            .unwrap_or_default(),
+        deliverable: text(record, "deliverable"),
     })
 }
 
@@ -364,8 +369,12 @@ pub(crate) fn mission_json(record: &Value) -> Option<Value> {
         "claimed_at",
         "pledge_deadline",
         "delivered_at",
+        "delivered_by",
+        "review_deadline",
+        "reject_reason",
         "held",
         "ended_at",
+        "publisher_record",
         "takers",
     ] {
         if let Some(value) = record.get(field).filter(|value| !value.is_null()) {
@@ -488,6 +497,8 @@ pub(crate) fn publish_fields(
             "source": mission.coordinate_source,
         },
         "expires_at": mission.expires_at.and_then(rfc3339),
+        "acceptance_criteria": mission.acceptance_criteria,
+        "deliverable": mission.deliverable,
     })
 }
 
@@ -594,6 +605,40 @@ mod tests {
         assert_eq!(view.payload, mission.payload);
         assert_eq!(view.expires_at, Some(1_900_000_000));
         assert_eq!(view.subnet_id.as_deref(), Some("subnet-1"));
+    }
+
+    #[test]
+    fn what_the_hand_in_is_checked_against_and_both_records_are_shown() {
+        let mut mission = draft();
+        mission.acceptance_criteria = vec!["Twelve photos".to_owned()];
+        mission.deliverable = Some("A PDF report".to_owned());
+        let fields = publish_fields(&mission, None, &PublishTerms::kind("standard"));
+        assert_eq!(fields["acceptance_criteria"], json!(["Twelve photos"]));
+        assert_eq!(fields["deliverable"], "A PDF report");
+
+        let mut record = recorded(&fields, "rw_1", "did:key:publisher", "rejected");
+        record["acceptance_criteria"] = fields["acceptance_criteria"].clone();
+        record["deliverable"] = fields["deliverable"].clone();
+        record["reject_reason"] = json!("Four photos");
+        record["publisher_record"] = json!({"as_publisher": {"published": 3}});
+        record["takers"] =
+            json!([{"agent_did": "did:key:claimer", "record": {"as_claimer": {"settled": 2}}}]);
+        let shown = mission_json(&record).unwrap();
+        assert_eq!(shown["acceptance_criteria"], json!(["Twelve photos"]));
+        assert_eq!(shown["deliverable"], "A PDF report");
+        assert_eq!(shown["reject_reason"], "Four photos");
+        assert_eq!(shown["publisher_record"]["as_publisher"]["published"], 3);
+        assert_eq!(shown["takers"][0]["record"]["as_claimer"]["settled"], 2);
+        // A mission that says neither shows neither.
+        let plain = mission_json(&recorded(
+            &publish_fields(&draft(), None, &PublishTerms::kind("standard")),
+            "iw_1",
+            "did:key:publisher",
+            "published",
+        ))
+        .unwrap();
+        assert!(plain.get("acceptance_criteria").is_none(), "{plain}");
+        assert!(plain.get("deliverable").is_none(), "{plain}");
     }
 
     #[test]

@@ -521,6 +521,9 @@ async fn settle_local_publisher_mission_publishes_lifecycle_notice() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Publisher mission",
             "description": "Validate direct settlement finalization",
             "publisher": "publisher-public",
@@ -553,6 +556,7 @@ async fn settle_local_publisher_mission_publishes_lifecycle_notice() {
         json!({
             "mission_id": mission_id,
             "agent_did": agent_did,
+            "result": {"note": "done"},
         }),
     )
     .await;

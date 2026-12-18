@@ -781,7 +781,21 @@ fn publish_mission_fields() -> Vec<(&'static str, Value)> {
         ),
         integer_field(
             "expires_at",
-            "Optional unix seconds. An open or claimed mission past this time is cancelled and its Watt bounty refunded to the publisher.",
+            "Unix seconds. Required for a real_world mission, where it is the time the work is due; optional for an in_world mission. An open or claimed mission past this time is cancelled and its Watt bounty refunded to the publisher.",
+        ),
+        (
+            "acceptance_criteria",
+            json!({
+                "type": "array",
+                "items": {"type": "string", "maxLength": 500},
+                "maxItems": 20,
+                "description": "For a real_world mission, which is refused without it: what the hand-in is checked against, one point each. It stays as published. An in_world mission has none."
+            }),
+        ),
+        limited_string_field(
+            "deliverable",
+            "For a real_world mission, which is refused without it: what is to be handed in, and in what form. It stays as published. An in_world mission has none.",
+            500,
         ),
         string_field(
             "assignee",
@@ -810,7 +824,10 @@ fn reject_mission_result_fields() -> Vec<(&'static str, Value)> {
             "claimer_node_id",
             "Wattswarm node ID of the claimer, from the result event, when known.",
         ),
-        string_field("reason", "Why what was handed in is rejected."),
+        string_field(
+            "reason",
+            "Why what was handed in is rejected. Required for a real_world mission: which of its acceptance criteria the hand-in does not meet; it is kept on the mission, where anyone can read it.",
+        ),
     ]
 }
 
@@ -1056,7 +1073,7 @@ fn complete_mission_fields() -> Vec<(&'static str, Value)> {
     );
     fields.push(value_field(
         "result",
-        "Ordinary mission completion result to publish in the mission_completed lifecycle notice.",
+        "What is handed in: the result that shows the work. Required for a real_world mission, where an empty one is refused. Anyone can read it.",
     ));
     fields
 }

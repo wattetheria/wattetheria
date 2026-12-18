@@ -483,6 +483,9 @@ async fn agent_event_approved_claim_commit_emits_gateway_claimed_event() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Auto approve claim",
             "description": "Publisher agent approves a remote Wattswarm claim.",
             "publisher": publisher_public_id,

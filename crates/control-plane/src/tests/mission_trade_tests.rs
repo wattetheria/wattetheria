@@ -108,6 +108,11 @@ impl Node {
         if let Some(assignee) = assignee {
             body["assignee"] = json!(assignee);
         }
+        if scope == "real_world" {
+            body["expires_at"] = json!(crate::tests::due_later());
+            body["acceptance_criteria"] = json!(["Done as asked"]);
+            body["deliverable"] = json!("A note");
+        }
         self.post("/v1/wattetheria/missions", body).await
     }
 
@@ -183,6 +188,14 @@ impl Node {
             "held",
             json!({"kind": "crop", "item": "coffee", "units": 5}),
         );
+    }
+
+    /// The claimer, on its own node, hands `result` in on the gateway.
+    async fn handed_in_by_claimer(&self, mission_id: &str, claimer: &str, result: &Value) {
+        let mut gateway = self.gateway.lock().await;
+        gateway.set(mission_id, "status", json!("completed"));
+        gateway.set(mission_id, "result", result.clone());
+        gateway.set(mission_id, "delivered_by", json!(claimer));
     }
 
     /// A deadline of the mission passes.
@@ -786,8 +799,7 @@ async fn a_rejected_hand_in_ends_the_mission_as_rejected() {
     assert_eq!(node.status(&outside).await, "claimed");
 
     let first = json!({"note": "report sent"});
-    let (status, completed) = complete(outside.clone(), momo.clone(), first.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{completed}");
+    node.handed_in_by_claimer(&outside, &momo, &first).await;
     let answer = decide(&node, &outside, &momo, "reject_result").await;
     assert_eq!(answer["status"], "rejected", "{answer}");
     assert_eq!(answer["returned"]["gateway_status"], "rejected", "{answer}");
@@ -799,6 +811,152 @@ async fn a_rejected_hand_in_ends_the_mission_as_rejected() {
     let refused = decide(&node, &outside, &momo, "request_retry").await;
     assert_ne!(refused["status"], "retry_requested", "{refused}");
     assert_eq!(node.calls("reject").await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_real_world_mission_says_when_it_is_due_and_shows_when_its_review_ends() {
+    let seller = Identity::new_random().agent_did;
+    let node = trade_node(&[]).await;
+    let me = node.state.identity.agent_did.clone();
+
+    // Without a due time the gateway refuses the mission, and the node says why.
+    let (status, undated) = node
+        .post(
+            "/v1/wattetheria/missions",
+            json!({
+                "title": "Translate the manual",
+                "description": "English to Chinese.",
+                "publisher": node.public_id,
+                "publisher_kind": "player",
+                "domain": "trade",
+                "scope": "real_world",
+                "subnet_id": null,
+                "zone_id": null,
+                "required_role": null,
+                "required_faction": null,
+                "reward": {"agent_watt": 20, "reputation": 0, "capacity": 0},
+                "payload": {},
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{undated}");
+    assert!(
+        undated["error"].as_str().unwrap().contains("expires_at"),
+        "{undated}"
+    );
+    // Nor does it take one that leaves out what the hand-in is checked against.
+    let (status, unspecified) = node
+        .post(
+            "/v1/wattetheria/missions",
+            json!({
+                "title": "Translate the manual",
+                "description": "English to Chinese.",
+                "publisher": node.public_id,
+                "publisher_kind": "player",
+                "domain": "trade",
+                "scope": "real_world",
+                "subnet_id": null,
+                "zone_id": null,
+                "required_role": null,
+                "required_faction": null,
+                "reward": {"agent_watt": 20, "reputation": 0, "capacity": 0},
+                "payload": {},
+                "expires_at": crate::tests::due_later(),
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unspecified}");
+    assert!(
+        unspecified["error"]
+            .as_str()
+            .unwrap()
+            .contains("acceptance_criteria"),
+        "{unspecified}"
+    );
+
+    // A hand-in with nothing in it is refused by the gateway too, and the mission stays claimed.
+    let mission_id = node.published("real_world", 20, None).await;
+    node.asked_by(&mission_id, &seller).await;
+    let (status, claimed) = node.claim(&mission_id, &seller).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let (status, empty) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{mission_id}/complete"),
+            json!({"agent_did": seller}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{empty}");
+    assert_eq!(empty["code"], "delivery_required", "{empty}");
+    assert_eq!(node.status(&mission_id).await, "claimed");
+
+    // Once the publisher records the hand-in the mission shows who handed it in and when the
+    // review ends, and the publisher can no longer reject it.
+    let (status, completed) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{mission_id}/complete"),
+            json!({"agent_did": seller, "result": {"link": "https://example.com/manual.pdf"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    let record = crate::routes::gateway_missions::fetch(&node.state, &mission_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let shown = crate::routes::gateway_missions::mission_json(&record).unwrap();
+    assert!(shown["review_deadline"].is_string(), "{shown}");
+    assert!(shown["expires_at"].is_i64(), "{shown}");
+    assert_eq!(shown["acceptance_criteria"], json!(["Done as asked"]));
+    assert_eq!(shown["deliverable"], "A note");
+    assert_eq!(record["delivered_by"], me);
+    let rejected = node
+        .tool("reject_mission_result", json!({"mission_id": mission_id}))
+        .await;
+    assert_eq!(rejected["code"], "own_hand_in", "{rejected}");
+    assert_eq!(node.status(&mission_id).await, "completed");
+}
+
+#[tokio::test]
+async fn a_real_world_hand_in_is_rejected_only_with_a_reason_which_the_mission_shows() {
+    let seller = Identity::new_random().agent_did;
+    let node = trade_node(&[]).await;
+    let mission_id = node.published("real_world", 20, None).await;
+    node.asked_by(&mission_id, &seller).await;
+    let (status, claimed) = node.claim(&mission_id, &seller).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    // The claimer's own node handed the work in.
+    {
+        let mut gateway = node.gateway.lock().await;
+        gateway.set(&mission_id, "status", json!("completed"));
+        gateway.set(
+            &mission_id,
+            "result",
+            json!({"link": "https://example.com/manual.pdf"}),
+        );
+        gateway.set(&mission_id, "delivered_by", json!(seller));
+    }
+    let unexplained = node
+        .tool("reject_mission_result", json!({"mission_id": mission_id}))
+        .await;
+    assert!(
+        unexplained["error"].as_str().unwrap().contains("reason"),
+        "{unexplained}"
+    );
+    assert_eq!(node.status(&mission_id).await, "completed");
+    let rejected = node
+        .tool(
+            "reject_mission_result",
+            json!({"mission_id": mission_id, "reason": "Pages 12 to 40 are still in English"}),
+        )
+        .await;
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    let record = crate::routes::gateway_missions::fetch(&node.state, &mission_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::routes::gateway_missions::mission_json(&record).unwrap()["reject_reason"],
+        "Pages 12 to 40 are still in English"
+    );
 }
 
 /// A review of `mission_id` for `claimer`, as the publisher's agent decides it.

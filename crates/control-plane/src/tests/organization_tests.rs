@@ -166,6 +166,9 @@ async fn organization_endpoints_and_views_work() {
     let organization_mission = json!({
         "organization_id": "aurora-consortium",
         "actor_public_id": echo,
+        "expires_at": crate::tests::due_later(),
+        "acceptance_criteria": ["Done as asked"],
+        "deliverable": "A note",
         "title": "Staff the frontier exchange",
         "description": "Coordinate organization members around the exchange lane.",
         "domain": "trade",
@@ -230,6 +233,9 @@ async fn organization_endpoints_and_views_work() {
         json!({
             "organization_id": "aurora-consortium",
             "actor_public_id": captain,
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Audit the frontier exchange",
             "description": "Verify the route books before expansion.",
             "domain": "power",

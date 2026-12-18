@@ -509,6 +509,9 @@ pub(crate) async fn publish_organization_mission(
         }),
         Some(state.public_geo_payload()),
     );
+    draft.expires_at = body.expires_at;
+    draft.acceptance_criteria = body.acceptance_criteria;
+    draft.deliverable = body.deliverable;
     // The organization's treasury is a local game construct; the Watt reward itself is held by
     // the gateway from the publishing node's account like any other mission's.
     let publisher_label =

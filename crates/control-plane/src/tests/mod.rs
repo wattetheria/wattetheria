@@ -80,6 +80,11 @@ use wattetheria_social::ports::transport_port::TransportPort;
 use wattswarm_protocol::types::TaskContract;
 
 #[allow(clippy::too_many_lines)]
+/// Unix seconds a month from now: when the `real_world` mission a test publishes is due.
+pub(crate) fn due_later() -> i64 {
+    Utc::now().timestamp() + 30 * 86_400
+}
+
 fn build_test_app(
     rate_limit: usize,
 ) -> (
@@ -2204,6 +2209,9 @@ async fn publish_trade_mission(app: Router, token: &str, spec: TradeMissionSpec<
         token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": spec.title,
             "description": spec.description,
             "publisher": "planet-test",
@@ -2531,13 +2539,15 @@ async fn complete_and_settle_mission(
     agent_did: &str,
 ) {
     let mission_id = mission_id.as_str().expect("mission id");
+    // The result is what the completion hands in; the claim carries it unread.
     for action in ["claim", "complete"] {
         assert_eq!(
             authed_post(
                 app.clone(),
                 token,
                 &format!("/v1/wattetheria/missions/{mission_id}/{action}"),
-                json!({"mission_id": mission_id, "agent_did": agent_did}),
+                json!({"mission_id": mission_id, "agent_did": agent_did,
+                       "result": {"note": "done"}}),
             )
             .await,
             StatusCode::OK

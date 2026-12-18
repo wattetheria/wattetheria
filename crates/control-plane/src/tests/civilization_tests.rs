@@ -6,6 +6,9 @@ async fn mission_lifecycle_settles_without_minting_treasury_watt() {
     let (_dir, app, token, _, state) = build_test_app(30);
 
     let publish_body = json!({
+        "expires_at": crate::tests::due_later(),
+        "acceptance_criteria": ["Done as asked"],
+        "deliverable": "A note",
         "title": "Stabilize the relay",
         "description": "Restore uptime on the frontier relay.",
         "publisher": "planet-test",
@@ -57,7 +60,8 @@ async fn mission_lifecycle_settles_without_minting_treasury_watt() {
                     .body(axum::body::Body::from(
                         json!({
                             "mission_id": mission_id,
-                            "agent_did": agent_did
+                            "agent_did": agent_did,
+                            "result": {"note": "relay restored"}
                         })
                         .to_string(),
                     ))
@@ -199,6 +203,9 @@ async fn civilization_briefing_and_generated_galaxy_events_work() {
         (
             "/v1/wattetheria/missions",
             json!({
+                "expires_at": crate::tests::due_later(),
+                "acceptance_criteria": ["Done as asked"],
+                "deliverable": "A note",
                 "title": "Defend gate",
                 "description": "Interdict raiders",
                 "publisher": "planet-test",

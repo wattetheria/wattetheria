@@ -2055,6 +2055,8 @@ fn draft_mission(
         Some(state.public_geo_payload()),
     );
     mission.expires_at = body.expires_at;
+    mission.acceptance_criteria = body.acceptance_criteria;
+    mission.deliverable = body.deliverable;
     if let Some(assignee) = assignee {
         mission.assignee_did = Some(assignee.did);
         mission.assignee_display_name = assignee.display_name;

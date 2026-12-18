@@ -169,6 +169,9 @@ async fn accepted_task_result_settles_using_approved_claimer_identity() {
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Accepted result identity mismatch",
             "description": "Accepted result must use the already approved claimer identity.",
             "publisher": publisher_public_id,
@@ -370,6 +373,9 @@ async fn agent_action_commit_settles_mission_completed_topic_without_candidate_f
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "Ordinary mission completed topic",
             "description": "Publisher settles an ordinary mission lifecycle topic.",
             "publisher": publisher_public_id,

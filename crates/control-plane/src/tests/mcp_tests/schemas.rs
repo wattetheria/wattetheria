@@ -738,7 +738,7 @@ async fn mcp_tools_list_surfaces_precise_input_schemas_for_agent_tools() {
     assert_eq!(
         complete_mission["inputSchema"]["properties"]["result"]["description"].as_str(),
         Some(
-            "Ordinary mission completion result to publish in the mission_completed lifecycle notice."
+            "What is handed in: the result that shows the work. Required for a real_world mission, where an empty one is refused. Anyone can read it."
         )
     );
     assert_eq!(

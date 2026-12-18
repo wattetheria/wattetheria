@@ -71,6 +71,9 @@ async fn publish_and_claim(
         token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": title,
             "description": "Relayed lifecycle notices never change a mission.",
             "publisher": public_id,

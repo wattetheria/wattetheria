@@ -217,6 +217,50 @@ fn named_payload(sent: &Value, mission_id: &str) -> Value {
 
 type GatewayState = axum::extract::State<SharedMissionGateway>;
 
+/// Why a publish request is refused for what it leaves out: a title, or for a `real_world`
+/// mission the time its work is due, still to come, what its hand-in is checked against, or
+/// what is to be handed in.
+fn publish_refusal(payload: &Value) -> Option<&'static str> {
+    if text(&payload["title"]).is_none() {
+        return Some("title is required");
+    }
+    if payload["scope"] != "real_world" {
+        return None;
+    }
+    let due =
+        text(&payload["expires_at"]).and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    if due.is_none_or(|at| at <= Utc::now()) {
+        return Some("expires_at is required");
+    }
+    let points = payload["acceptance_criteria"].as_array();
+    (points.is_none_or(Vec::is_empty) || text(&payload["deliverable"]).is_none())
+        .then_some("acceptance_criteria and deliverable are required")
+}
+
+/// What rejecting the hand-in of a `real_world` mission takes, and keeps: a hand-in the
+/// publisher did not record itself, and a reason. An `in_world` mission asks for neither.
+fn real_world_reject(record: &mut Value, payload: &Value) -> Option<axum::response::Response> {
+    if record["scope"] == "in_world" {
+        return None;
+    }
+    if record["delivered_by"] == record["publisher"] && record["claimer"] != record["publisher"] {
+        return Some(conflict("own_hand_in"));
+    }
+    let Some(reason) = text(&payload["reason"]) else {
+        return Some(refused(StatusCode::BAD_REQUEST, "reason is required"));
+    };
+    record["reject_reason"] = json!(reason);
+    None
+}
+
+/// A `real_world` mission keeps what it says of its hand-in; an `in_world` mission has none.
+fn keep_hand_in_terms(record: &mut Value, payload: &Value) {
+    if payload["scope"] == "real_world" {
+        record["acceptance_criteria"] = payload["acceptance_criteria"].clone();
+        record["deliverable"] = payload["deliverable"].clone();
+    }
+}
+
 async fn publish(
     axum::extract::State(gateway): GatewayState,
     Json(body): Json<Value>,
@@ -240,9 +284,9 @@ async fn publish(
         existing["already_published"] = json!(true);
         return Json(existing).into_response();
     }
-    let Some(title) = text(&payload["title"]) else {
-        return refused(StatusCode::BAD_REQUEST, "title is required");
-    };
+    if let Some(missing) = publish_refusal(&payload) {
+        return refused(StatusCode::BAD_REQUEST, missing);
+    }
     let amount = payload["reward"]["amount"].as_i64().unwrap_or(0);
     let kind = payload["reward"]["kind"].as_str().map_or_else(
         || if amount > 0 { "watt" } else { "none" }.to_owned(),
@@ -275,13 +319,13 @@ async fn publish(
     }
     let at = now();
     let mission_id = new_mission_id(&payload["scope"]);
-    let record = json!({
+    let mut record = json!({
         "mission_id": mission_id,
         "kind": mission_kind,
         "scope": payload["scope"],
         "publisher": payload["publisher"],
         "publisher_label": payload["publisher_label"],
-        "title": title,
+        "title": payload["title"],
         "description": payload["description"],
         "domain": payload["domain"],
         "payload": named_payload(&payload["payload"], &mission_id),
@@ -310,6 +354,7 @@ async fn publish(
         "created_at": at,
         "updated_at": at,
     });
+    keep_hand_in_terms(&mut record, &payload);
     gateway.requests.insert(request, mission_id);
     gateway.seed(record.clone());
     if gateway.lost_publish_answers > 0 {
@@ -583,13 +628,19 @@ async fn command(
             }
             let result = payload["result"].clone();
             match status.as_str() {
-                "claimed" if in_world && result.is_null() => {
+                "claimed" if result.is_null() => {
                     return conflict("delivery_required");
                 }
                 "claimed" => {
                     record["result"] = result;
                     record["delivered_at"] = json!(at);
                     record["status"] = json!("completed");
+                    // Only a `real_world` mission notes who handed it in and gets a review time.
+                    if !in_world {
+                        record["delivered_by"] = payload["signer"].clone();
+                        record["review_deadline"] =
+                            json!((Utc::now() + chrono::Duration::hours(72)).to_rfc3339());
+                    }
                 }
                 // A mission is handed in once: handing in again changes nothing.
                 "completed" => return Json(record).into_response(),
@@ -602,6 +653,9 @@ async fn command(
             }
             if !handed_in {
                 return conflict("nothing_handed_in");
+            }
+            if let Some(refusal) = real_world_reject(&mut record, &payload) {
+                return refusal;
             }
             // The mission ends as rejected; the reward and held items go back.
             record["status"] = json!("rejected");
@@ -1029,15 +1083,24 @@ pub(super) fn mission_gateway(state: &ControlPlaneState) -> SharedMissionGateway
 }
 
 /// Publishes `mission` on the node's gateway the way the node itself does, and returns the
-/// record the gateway keeps, which carries the id the gateway made for it.
+/// record the gateway keeps, which carries the id the gateway made for it. A mission that
+/// does not say when it is due is due in a month.
 pub(super) async fn gateway_publish(
     state: &ControlPlaneState,
     mission: &wattetheria_kernel::civilization::missions::CivilMission,
 ) -> Value {
+    let mut mission = mission.clone();
+    mission.expires_at.get_or_insert_with(super::due_later);
+    if mission.acceptance_criteria.is_empty() {
+        mission.acceptance_criteria = vec!["Done as asked".to_owned()];
+    }
+    mission
+        .deliverable
+        .get_or_insert_with(|| "A note".to_owned());
     crate::routes::gateway_missions::publish(
         state,
         &uuid::Uuid::new_v4().to_string(),
-        mission,
+        &mission,
         None,
         &crate::routes::gateway_missions::PublishTerms::kind(
             crate::routes::gateway_missions::KIND_STANDARD,

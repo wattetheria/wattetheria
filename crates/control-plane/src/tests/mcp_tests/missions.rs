@@ -16,6 +16,9 @@ async fn mcp_complete_mission_publishes_ordinary_lifecycle_notice_without_candid
         &token,
         "/v1/wattetheria/missions",
         json!({
+            "expires_at": crate::tests::due_later(),
+            "acceptance_criteria": ["Done as asked"],
+            "deliverable": "A note",
             "title": "MCP ordinary complete",
             "description": "MCP complete_mission stays on ordinary mission lifecycle.",
             "publisher": public_id,
@@ -99,6 +102,9 @@ async fn mcp_publish_mission_uses_current_local_public_identity() {
             "params": {
                 "name": "publish_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "MCP local publisher",
                     "description": "Publisher should be injected by the local MCP server.",
                     "publisher": "wrong-manual-value",
@@ -164,6 +170,9 @@ async fn mcp_publish_mission_with_a_watt_bounty_needs_a_gateway_ledger() {
             "params": {
                 "name": "publish_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "Bounty without a ledger",
                     "description": "This node has no gateway, so the bounty cannot be locked.",
                     "domain": "trade",
@@ -200,6 +209,9 @@ async fn mcp_publish_mission_with_a_watt_bounty_needs_a_gateway_ledger() {
             "params": {
                 "name": "publish_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "Zero bounty",
                     "description": "Reputation only.",
                     "domain": "trade",
@@ -230,6 +242,9 @@ async fn mcp_publish_mission_limits_human_text_without_language_whitelists() {
             "params": {
                 "name": "publish_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "中".repeat(257),
                     "description": "描述",
                     "domain": "trade",
@@ -260,6 +275,9 @@ async fn mcp_publish_mission_limits_human_text_without_language_whitelists() {
             "params": {
                 "name": "publish_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "中文 English العربية 日本語 🙂",
                     "description": "Без language whitelist: हिन्दी 한국어",
                     "domain": "trade",
@@ -289,6 +307,9 @@ async fn mcp_publish_tools_keep_watt_bounties_and_real_asset_delegation_apart() 
         (
             "publish_delegated_mission",
             json!({
+                "expires_at": crate::tests::due_later(),
+                "acceptance_criteria": ["Done as asked"],
+                "deliverable": "A note",
                 "title": "Delegated with Watt",
                 "description": "A real-asset mission must not also carry a Watt reward.",
                 "domain": "trade",
@@ -301,6 +322,9 @@ async fn mcp_publish_tools_keep_watt_bounties_and_real_asset_delegation_apart() 
         (
             "publish_delegated_mission",
             json!({
+                "expires_at": crate::tests::due_later(),
+                "acceptance_criteria": ["Done as asked"],
+                "deliverable": "A note",
                 "title": "Delegated without delegation",
                 "description": "Must not silently become a plain mission.",
                 "domain": "trade",
@@ -311,6 +335,9 @@ async fn mcp_publish_tools_keep_watt_bounties_and_real_asset_delegation_apart() 
         (
             "publish_delegated_mission",
             json!({
+                "expires_at": crate::tests::due_later(),
+                "acceptance_criteria": ["Done as asked"],
+                "deliverable": "A note",
                 "title": "Delegated but disabled",
                 "description": "enabled: false is not a delegation.",
                 "domain": "trade",
@@ -322,6 +349,9 @@ async fn mcp_publish_tools_keep_watt_bounties_and_real_asset_delegation_apart() 
         (
             "publish_mission",
             json!({
+                "expires_at": crate::tests::due_later(),
+                "acceptance_criteria": ["Done as asked"],
+                "deliverable": "A note",
                 "title": "Watt tool with delegation",
                 "description": "The Watt tool must not take real-asset settlement.",
                 "domain": "trade",
@@ -373,6 +403,9 @@ async fn mcp_publish_delegated_mission_surfaces_servicenet_settlement_details() 
             "params": {
                 "name": "publish_delegated_mission",
                 "arguments": {
+                    "expires_at": crate::tests::due_later(),
+                    "acceptance_criteria": ["Done as asked"],
+                    "deliverable": "A note",
                     "title": "Funded ServiceNet escrow task",
                     "description": "Publish a real reward mission with third-party settlement metadata.",
                     "domain": "trade",

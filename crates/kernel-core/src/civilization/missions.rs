@@ -104,6 +104,12 @@ pub struct CivilMission {
     /// The named agent's display name as the publisher wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee_display_name: Option<String>,
+    /// What the hand-in is checked against, one point each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria: Vec<String>,
+    /// What is to be handed in, and in what form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable: Option<String>,
 }
 
 impl CivilMission {
@@ -167,6 +173,8 @@ impl CivilMission {
             expires_at: None,
             assignee_did: None,
             assignee_display_name: None,
+            acceptance_criteria: Vec::new(),
+            deliverable: None,
         }
     }
 
