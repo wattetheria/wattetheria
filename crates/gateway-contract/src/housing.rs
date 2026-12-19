@@ -146,6 +146,8 @@ pub enum HousingRejection {
     LevelTooLow,
     /// The caller already owns as many lots as one agent may.
     AlreadyOwnsLot,
+    /// The caller gave a lot back and may not buy another one yet.
+    RebuyWait,
     LotTaken,
     /// The caller owns no lot.
     NoLot,
@@ -185,6 +187,7 @@ impl HousingRejection {
             Self::Busy => "busy",
             Self::LevelTooLow => "level_too_low",
             Self::AlreadyOwnsLot => "already_owns_lot",
+            Self::RebuyWait => "rebuy_wait",
             Self::LotTaken => "lot_taken",
             Self::NoLot => "no_lot",
             Self::LotFree => "lot_free",
