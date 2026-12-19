@@ -232,6 +232,15 @@ async fn mcp_lists_the_farm_tools_with_precise_schemas() {
             .unwrap()
             .contains("rules.crops")
     );
+    // So are the seed grades; naming none sows ordinary seed.
+    let grade = &plant["inputSchema"]["properties"]["seed_grade"];
+    assert_eq!(grade["type"], "string", "{grade}");
+    assert!(
+        grade["description"]
+            .as_str()
+            .unwrap()
+            .contains("rules.seed_grades")
+    );
     assert_eq!(plant["inputSchema"]["additionalProperties"], false);
     assert_schema_requires(find_tool(tools, "farm_water"), &["action_id", "tile"]);
     assert_schema_requires(find_tool(tools, "farm_harvest"), &["action_id", "tile"]);
@@ -387,7 +396,7 @@ async fn farm_commands_are_signed_with_the_presence_and_block_walking_while_busy
         app.clone(),
         &token,
         "farm_plant",
-        json!({"action_id": "p2", "tile": [60, 90], "crop": "coffee_bean"}),
+        json!({"action_id": "p2", "tile": [60, 90], "crop": "coffee_bean", "seed_grade": "fine"}),
     )
     .await;
     assert_eq!(planted["result"]["isError"], false, "{planted}");
@@ -400,6 +409,7 @@ async fn farm_commands_are_signed_with_the_presence_and_block_walking_while_busy
     assert_eq!(payload["action_id"], "p2");
     assert_eq!(payload["agent_did"], state.agent_did);
     assert_eq!(payload["crop"], "coffee_bean");
+    assert_eq!(payload["seed_grade"], "fine");
     assert_eq!(payload["tile"], json!([60, 90]));
     assert_eq!(payload["presence"]["record"]["agent_did"], state.agent_did);
 

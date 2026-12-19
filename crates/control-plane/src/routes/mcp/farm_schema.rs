@@ -47,6 +47,10 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
                     "crop",
                     "Crop to plant: a crop id from game_info's rules.crops, which lists this season's crops with their prices and the Space level (min_level) each needs.",
                 ),
+                string_field(
+                    "seed_grade",
+                    "Grade of the seed: a seed_grade id from game_info's rules.seed_grades. Omit it for ordinary seed.",
+                ),
             ],
             vec!["action_id", "tile", "crop"],
         ),

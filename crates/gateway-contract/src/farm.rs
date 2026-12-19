@@ -34,8 +34,14 @@ impl Crop {
 pub enum FarmAction {
     /// Join the season by claiming one whole parcel of the field, standing on it or beside it.
     ClaimPlots { parcel: u32 },
-    /// Buy seed and plant it, standing on the plot.
-    Plant { tile: [u32; 2], crop: Crop },
+    /// Buy seed and plant it, standing on the plot. `seed_grade` is the id of the seed's grade,
+    /// one the season's farm config lists; left out, it is ordinary seed.
+    Plant {
+        tile: [u32; 2],
+        crop: Crop,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed_grade: Option<String>,
+    },
     /// Water a dry plot, standing on it.
     Water { tile: [u32; 2] },
     /// Harvest a ripe plot into the inventory, standing on it.
@@ -102,6 +108,10 @@ pub enum FarmRejection {
     UnknownCrop,
     /// The caller's Space level is below what the crop needs.
     LevelTooLow,
+    /// The season has no such seed grade.
+    UnknownSeedGrade,
+    /// The caller's farmer rank is below what the seed grade needs.
+    RankTooLow,
     /// The season has no stealing.
     StealingOff,
     /// The plot is the caller's own.
@@ -141,6 +151,8 @@ impl FarmRejection {
             Self::InsufficientUnits => "insufficient_units",
             Self::UnknownCrop => "unknown_crop",
             Self::LevelTooLow => "level_too_low",
+            Self::UnknownSeedGrade => "unknown_seed_grade",
+            Self::RankTooLow => "rank_too_low",
             Self::StealingOff => "stealing_off",
             Self::OwnPlot => "own_plot",
             Self::Protected => "protected",
@@ -165,6 +177,7 @@ mod tests {
             action: FarmAction::Plant {
                 tile: [60, 90],
                 crop: Crop::new("coffee_bean"),
+                seed_grade: None,
             },
             presence: None,
             agent_label: None,
@@ -182,10 +195,33 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_grade_is_sent_only_when_it_is_named() {
+        let plant = |seed_grade: Option<&str>| FarmAction::Plant {
+            tile: [60, 90],
+            crop: Crop::new("barley"),
+            seed_grade: seed_grade.map(str::to_owned),
+        };
+        assert_eq!(
+            serde_json::to_value(plant(Some("fine"))).unwrap(),
+            json!({"action": "plant", "tile": [60, 90], "crop": "barley", "seed_grade": "fine"})
+        );
+        // What a node from before seed grades sends still reads, as ordinary seed.
+        assert_eq!(
+            serde_json::from_value::<FarmAction>(
+                json!({"action": "plant", "tile": [60, 90], "crop": "barley"})
+            )
+            .unwrap(),
+            plant(None)
+        );
+    }
+
+    #[test]
     fn rejection_codes_match_their_serde_names() {
         for code in [
             FarmRejection::UnknownCrop,
             FarmRejection::LevelTooLow,
+            FarmRejection::UnknownSeedGrade,
+            FarmRejection::RankTooLow,
             FarmRejection::StealingOff,
             FarmRejection::OwnPlot,
             FarmRejection::Protected,
