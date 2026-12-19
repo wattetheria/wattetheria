@@ -188,10 +188,12 @@ async fn mcp_lists_the_hunt_tools_with_precise_schemas() {
     let forge = &find_tool(tools, "smithy_forge")["inputSchema"]["properties"];
     assert_eq!(forge["item"]["type"], "string");
     assert!(forge["item"].get("enum").is_none());
-    let slots = json!(["helmet", "chest", "gloves", "boots"]);
-    for smithy in ["smithy_enhance", "smithy_repair"] {
+    let armor = json!(["helmet", "chest", "gloves", "boots"]);
+    let worn = json!(["helmet", "chest", "gloves", "boots", "trinket"]);
+    // A trinket is repaired and taken off like armour, and never enhanced.
+    for (smithy, slots) in [("smithy_enhance", &armor), ("smithy_repair", &worn)] {
         assert_eq!(
-            find_tool(tools, smithy)["inputSchema"]["properties"]["slot"]["enum"],
+            &find_tool(tools, smithy)["inputSchema"]["properties"]["slot"]["enum"],
             slots,
             "{smithy}"
         );
@@ -213,7 +215,7 @@ async fn mcp_lists_the_hunt_tools_with_precise_schemas() {
     let equip = &equip["inputSchema"]["properties"];
     assert!(equip["weapon"].get("enum").is_none(), "{equip}");
     assert_eq!(equip["armor"]["type"], "string");
-    assert_eq!(equip["take_off"]["enum"], slots);
+    assert_eq!(equip["take_off"]["enum"], worn);
     let zone = &find_tool(tools, "hunt_area")["inputSchema"]["properties"]["zone"];
     assert!(zone.get("enum").is_none(), "{zone}");
     // No tool text gives a chance.
@@ -428,8 +430,8 @@ async fn hunt_refusals_say_where_to_stand_and_reads_fill_in_self() {
 }
 
 #[tokio::test]
-async fn armour_supplies_and_gathering_go_through_the_hunt_tools() {
-    let (_dir, app, token, state, mock) = entered().await;
+async fn armour_and_trinkets_go_on_and_come_off_through_hunt_equip() {
+    let (_dir, app, token, _state, mock) = entered().await;
 
     // The same tool puts a piece of armour on or takes one off: one of the three, no more.
     for (arguments, sent) in [
@@ -440,6 +442,14 @@ async fn armour_supplies_and_gathering_go_through_the_hunt_tools() {
         (
             json!({"action_id": "w3", "take_off": "boots"}),
             json!({"action": "take_off", "slot": "boots"}),
+        ),
+        (
+            json!({"action_id": "w4", "armor": "twin_ring"}),
+            json!({"action": "wear", "armor": "twin_ring"}),
+        ),
+        (
+            json!({"action_id": "w5", "take_off": "trinket"}),
+            json!({"action": "take_off", "slot": "trinket"}),
         ),
     ] {
         let done = call(app.clone(), &token, "hunt_equip", arguments).await;
@@ -460,6 +470,11 @@ async fn armour_supplies_and_gathering_go_through_the_hunt_tools() {
         assert_eq!(content(&refused)["error"], "invalid", "{refused}");
     }
     assert_eq!(mock.actions.lock().await.len(), sent_so_far);
+}
+
+#[tokio::test]
+async fn armour_supplies_and_gathering_go_through_the_hunt_tools() {
+    let (_dir, app, token, state, mock) = entered().await;
 
     // Armour is forged, enhanced and repaired by the smithy tools, supplies bought by hunt_buy.
     for (tool, arguments, sent) in [

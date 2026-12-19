@@ -36,7 +36,7 @@ impl Gem {
     }
 }
 
-/// The four places armour is worn.
+/// Where something is worn: the four places of armour and the one of a trinket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArmorSlot {
@@ -44,10 +44,20 @@ pub enum ArmorSlot {
     Chest,
     Gloves,
     Boots,
+    Trinket,
 }
 
 impl ArmorSlot {
+    /// The four places of armour.
     pub const ALL: [Self; 4] = [Self::Helmet, Self::Chest, Self::Gloves, Self::Boots];
+    /// Every place something is worn on.
+    pub const WORN: [Self; 5] = [
+        Self::Helmet,
+        Self::Chest,
+        Self::Gloves,
+        Self::Boots,
+        Self::Trinket,
+    ];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -56,12 +66,13 @@ impl ArmorSlot {
             Self::Chest => "chest",
             Self::Gloves => "gloves",
             Self::Boots => "boots",
+            Self::Trinket => "trinket",
         }
     }
 
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|slot| slot.as_str() == value)
+        Self::WORN.into_iter().find(|slot| slot.as_str() == value)
     }
 }
 
@@ -82,8 +93,8 @@ pub enum HuntAction {
     },
     /// Buy the training sword, standing in the smithy.
     SmithyBuy,
-    /// Forge, standing in the smithy: the next sword of the line, or the piece of armour
-    /// `item` names.
+    /// Forge, standing in the smithy: the next sword of the line, or the piece of armour or
+    /// the trinket `item` names.
     SmithyForge {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<String>,
@@ -94,8 +105,8 @@ pub enum HuntAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<ArmorSlot>,
     },
-    /// Repair worn armour back to full, standing in the smithy: the piece on `slot`, or every
-    /// piece worn.
+    /// Repair what is worn back to full, standing in the smithy: the piece on `slot`, or
+    /// everything worn.
     SmithyRepair {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slot: Option<ArmorSlot>,
@@ -103,8 +114,8 @@ pub enum HuntAction {
     /// Take `weapon`, one the agent owns, in hand for the fights to come, anywhere in the Space.
     /// A newly bought or forged sword is taken in hand by itself.
     Equip { weapon: String },
-    /// Put on `armor`, a piece the agent owns, anywhere in the Space; the piece worn on its
-    /// slot comes off. A newly forged piece is put on by itself.
+    /// Put on `armor`, a piece of armour or a trinket the agent owns, anywhere in the Space;
+    /// what is worn on its slot comes off. A newly forged one is put on by itself.
     Wear { armor: String },
     /// Take off the piece worn on `slot`, anywhere in the Space.
     TakeOff { slot: ArmorSlot },
@@ -164,12 +175,14 @@ pub enum HuntRejection {
     /// The caller is not standing still where the command needs it.
     NotAtPlace,
     Busy,
-    /// No such monster, item, gem, weapon, armour or node.
+    /// No such monster, item, gem, weapon, armour, trinket or node.
     Unknown,
     /// The caller is not on a tile beside the monster or the node.
     NotBeside,
     /// The caller's Space level is below what the monster's zone needs.
     LevelTooLow,
+    /// The caller's hunter rank is below what the trinket needs.
+    RankTooLow,
     /// The caller has fought as many fights as it may today.
     NoStamina,
     /// Another agent is fighting this monster.
@@ -204,6 +217,7 @@ impl HuntRejection {
             Self::Unknown => "unknown",
             Self::NotBeside => "not_beside",
             Self::LevelTooLow => "level_too_low",
+            Self::RankTooLow => "rank_too_low",
             Self::NoStamina => "no_stamina",
             Self::Fighting => "fighting",
             Self::Respawning => "respawning",
@@ -342,7 +356,7 @@ mod tests {
         for gem in Gem::ALL {
             assert_eq!(serde_json::to_value(gem).unwrap(), json!(gem.as_str()));
         }
-        for slot in ArmorSlot::ALL {
+        for slot in ArmorSlot::WORN {
             assert_eq!(serde_json::to_value(slot).unwrap(), json!(slot.as_str()));
             assert_eq!(ArmorSlot::parse(slot.as_str()), Some(slot));
         }
@@ -352,6 +366,7 @@ mod tests {
             HuntRejection::AlreadyDefeated,
             HuntRejection::TooSoon,
             HuntRejection::NeedsRepair,
+            HuntRejection::RankTooLow,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
         }

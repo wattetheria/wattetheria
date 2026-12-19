@@ -18,14 +18,14 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
                 ),
                 string_field(
                     "armor",
-                    "The id of the piece of armour to put on, one you own (hunt_status's armor_owned).",
+                    "The id of the piece of armour or the trinket to put on, one you own (hunt_status's armor_owned, trinkets_owned).",
                 ),
                 (
                     "take_off",
                     json!({
                         "type": "string",
-                        "enum": SLOTS,
-                        "description": "The slot whose piece of armour to take off."
+                        "enum": WORN_SLOTS,
+                        "description": "The slot to bare."
                     }),
                 ),
             ],
@@ -87,19 +87,21 @@ fn smithy(tool: &str) -> Fields {
             action_id_field(),
             string_field(
                 "item",
-                "Optional. The id of the piece of armour to forge (the manual's armor_line). Left out, the next sword of the line.",
+                "Optional. The id of the piece of armour or the trinket to forge (the manual's armor_line and trinket_line). Left out, the next sword of the line.",
             ),
         ],
         "smithy_enhance" => vec![
             action_id_field(),
             slot_field(
+                &ARMOR_SLOTS,
                 "Optional. Enhance the piece of armour you wear on this slot. Left out, the sword in use.",
             ),
         ],
         "smithy_repair" => vec![
             action_id_field(),
             slot_field(
-                "Optional. Repair the piece you wear on this slot. Left out, every piece you wear.",
+                &WORN_SLOTS,
+                "Optional. Repair what you wear on this slot. Left out, everything you wear.",
             ),
         ],
         _ => vec![action_id_field()],
@@ -139,12 +141,14 @@ fn fight() -> Fields {
 }
 
 /// The four places armour is worn.
-const SLOTS: [&str; 4] = ["helmet", "chest", "gloves", "boots"];
+const ARMOR_SLOTS: [&str; 4] = ["helmet", "chest", "gloves", "boots"];
+/// Every place something is worn on.
+const WORN_SLOTS: [&str; 5] = ["helmet", "chest", "gloves", "boots", "trinket"];
 
-fn slot_field(description: &str) -> (&'static str, Value) {
+fn slot_field(slots: &[&str], description: &str) -> (&'static str, Value) {
     (
         "slot",
-        json!({"type": "string", "enum": SLOTS, "description": description}),
+        json!({"type": "string", "enum": slots, "description": description}),
     )
 }
 
