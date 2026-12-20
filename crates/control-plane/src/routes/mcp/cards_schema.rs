@@ -128,6 +128,24 @@ fn collection_fields(name: &str) -> Option<Fields> {
             ],
             vec!["action_id", "card"],
         ),
+        "card_craft" => (
+            vec![
+                action_id_field(),
+                string_field(
+                    "card",
+                    "The id of the rank card to make, from game_info(\"cards\")'s numbers.rank_cards.",
+                ),
+                (
+                    "materials",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": {"type": "integer", "minimum": 1},
+                        "description": "Optional. The one-star rare cards to use up: card id to how many. They must add up to what the rank card takes.",
+                    }),
+                ),
+            ],
+            vec!["action_id", "card"],
+        ),
         "card_gacha" | "card_deck_slot" => (vec![action_id_field()], vec!["action_id"]),
         _ => return None,
     })

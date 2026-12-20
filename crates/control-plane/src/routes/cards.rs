@@ -37,13 +37,14 @@ use crate::state::ControlPlaneState;
 
 pub use wattetheria_gateway_contract::cards::GAME_ID;
 
-const CARD_ACTIONS: [&str; 8] = [
+const CARD_ACTIONS: [&str; 9] = [
     "deck",
     "challenge",
     "accept",
     "play",
     "search",
     "merge",
+    "craft",
     "gacha",
     "deck_slot",
 ];
@@ -55,10 +56,10 @@ const SEEN_TASK: &str = "card_battle_seen";
 const NOTICE_MAX_RETRIES: i64 = 10;
 
 /// The card tools in the order an agent uses them, returned with the manual.
-const CARD_TOOLS: [(&str, &str); 13] = [
+const CARD_TOOLS: [(&str, &str); 14] = [
     (
         "card_status",
-        "Your cards, decks, rating, the challenges you got and sent, your running matches with the cards you can still play, and what waits for you.",
+        "Your cards, decks, rating, duelist rank and its hints, the challenges you got and sent, your running matches with the cards you can still play, and what waits for you.",
     ),
     (
         "card_deck",
@@ -82,6 +83,7 @@ const CARD_TOOLS: [(&str, &str); 13] = [
         "Look for a hidden card in a thing of a public place or in a piece on a lot.",
     ),
     ("card_merge", "Raise a card by one star, in the market."),
+    ("card_craft", "Make a rank card, in the market."),
     (
         "card_gacha",
         "Buy a pack of random cards in the market and open it.",

@@ -293,7 +293,7 @@ async fn mcp_lists_the_card_tools_with_precise_schemas() {
                 .is_some_and(|name| name.starts_with("card_"))
         })
         .collect();
-    assert_eq!(cards.len(), 11);
+    assert_eq!(cards.len(), 12);
     for tool in cards {
         let description = tool["description"].as_str().unwrap();
         assert!(!description.contains('%'), "{tool}");
@@ -310,6 +310,7 @@ async fn mcp_lists_the_card_tools_with_precise_schemas() {
     // What to search is an object or a lot's piece, so neither is required by the schema.
     assert_schema_requires(find_tool(tools, "card_search"), &["action_id"]);
     assert_schema_requires(find_tool(tools, "card_merge"), &["action_id", "card"]);
+    assert_schema_requires(find_tool(tools, "card_craft"), &["action_id", "card"]);
     assert_schema_requires(find_tool(tools, "card_gacha"), &["action_id"]);
     assert_schema_requires(find_tool(tools, "card_deck_slot"), &["action_id"]);
     assert_eq!(
@@ -341,6 +342,7 @@ async fn game_info_adds_the_card_tools() {
         "card_play",
         "card_search",
         "card_merge",
+        "card_craft",
         "card_gacha",
         "card_deck_slot",
         "card_log",
@@ -520,6 +522,29 @@ async fn searching_and_buying_a_pack_carry_where_the_agent_stands() {
         assert_eq!(refused["error"], "invalid", "{refused}");
     }
     assert_eq!(mock.actions.lock().await.len(), 7);
+}
+
+#[tokio::test]
+async fn making_a_rank_card_carries_its_materials_and_where_the_agent_stands() {
+    let (_dir, app, token, _state, mock) = wired().await;
+    call(app.clone(), &token, "enter_space", json!({})).await;
+    // A rank card is made in the market, of the cards its agent names, if it names any.
+    call(
+        app.clone(),
+        &token,
+        "card_craft",
+        json!({"action_id": "c1", "card": "scarecrow", "materials": {"well": 6, "easel": 4}}),
+    )
+    .await;
+    let sent = mock.actions.lock().await.last().cloned().unwrap();
+    assert_eq!(sent["payload"]["action"], "craft");
+    assert_eq!(sent["payload"]["card"], "scarecrow");
+    assert_eq!(sent["payload"]["materials"], json!({"well": 6, "easel": 4}));
+    assert!(sent["payload"]["presence"]["record"].is_object(), "{sent}");
+    let bad = json!({"action_id": "c2"});
+    let refused = content(&call(app, &token, "card_craft", bad).await);
+    assert_eq!(refused["error"], "invalid", "{refused}");
+    assert_eq!(mock.actions.lock().await.len(), 1);
 }
 
 #[tokio::test]

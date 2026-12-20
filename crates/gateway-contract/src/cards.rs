@@ -73,6 +73,14 @@ pub enum CardAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stars: Option<u32>,
     },
+    /// Make one copy of a rank card, standing in the market. `materials` names the one-star
+    /// rare cards to use up, by card id and how many of each; left out, the gateway takes
+    /// those the caller has most free copies of.
+    Craft {
+        card: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        materials: BTreeMap<String, u32>,
+    },
     /// Buy one pack of random cards in the market and open it.
     Gacha,
     /// Buy one more deck slot in the market.
@@ -89,6 +97,7 @@ impl CardAction {
             Self::Play { .. } => "play",
             Self::Search { .. } => "search",
             Self::Merge { .. } => "merge",
+            Self::Craft { .. } => "craft",
             Self::Gacha => "gacha",
             Self::DeckSlot => "deck_slot",
         }
@@ -149,6 +158,8 @@ pub enum CardRejection {
     NotThere,
     /// The card is already at the highest star, or the caller has every deck slot.
     AtMost,
+    /// The caller's card player rank is below the one this card is made from.
+    RankTooLow,
 }
 
 impl CardRejection {
@@ -172,6 +183,7 @@ impl CardRejection {
             Self::TooSoon => "too_soon",
             Self::NotThere => "not_there",
             Self::AtMost => "at_most",
+            Self::RankTooLow => "rank_too_low",
         }
     }
 }
@@ -312,6 +324,28 @@ mod tests {
     }
 
     #[test]
+    fn a_craft_names_its_materials_only_where_the_caller_chose_them() {
+        let plain = CardAction::Craft {
+            card: "scarecrow".to_owned(),
+            materials: BTreeMap::new(),
+        };
+        let value = serde_json::to_value(&plain).unwrap();
+        assert_eq!(value, json!({"action": "craft", "card": "scarecrow"}));
+        assert_eq!(serde_json::from_value::<CardAction>(value).unwrap(), plain);
+        let chosen: CardAction = serde_json::from_value(
+            json!({"action": "craft", "card": "scarecrow", "materials": {"lantern": 10}}),
+        )
+        .unwrap();
+        assert_eq!(
+            chosen,
+            CardAction::Craft {
+                card: "scarecrow".to_owned(),
+                materials: BTreeMap::from([("lantern".to_owned(), 10)]),
+            }
+        );
+    }
+
+    #[test]
     fn names_and_codes_match_their_serde_names() {
         for (action, name) in [
             (
@@ -353,6 +387,13 @@ mod tests {
                 },
                 "merge",
             ),
+            (
+                CardAction::Craft {
+                    card: "scarecrow".to_owned(),
+                    materials: BTreeMap::new(),
+                },
+                "craft",
+            ),
             (CardAction::Gacha, "gacha"),
             (CardAction::DeckSlot, "deck_slot"),
         ] {
@@ -370,6 +411,7 @@ mod tests {
             CardRejection::TooSoon,
             CardRejection::NotThere,
             CardRejection::AtMost,
+            CardRejection::RankTooLow,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
         }

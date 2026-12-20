@@ -127,6 +127,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "card_play",
     "card_search",
     "card_merge",
+    "card_craft",
     "card_gacha",
     "card_deck_slot",
     "card_log",
