@@ -14,6 +14,7 @@ use tracing::warn;
 use wattetheria_kernel::identity::fingerprint_from_did_key;
 use wattetheria_kernel::network::agent_registration::load_active_membership_credential;
 
+use crate::gateway_account::{self, Alias};
 use crate::state::ControlPlaneState;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -199,6 +200,9 @@ fn command_fields(fields: Value) -> Result<Value> {
 pub struct LedgerClient {
     client: Client,
     base_url: String,
+    /// Set when this node's key signs for another account than its own DID: what is sent is
+    /// renamed to the account and what comes back to this node's DID.
+    alias: Option<Alias>,
 }
 
 impl LedgerClient {
@@ -207,7 +211,9 @@ impl LedgerClient {
     #[must_use]
     pub fn from_state(state: &ControlPlaneState) -> Option<Self> {
         let gateway_url = state.gateway_urls.first()?;
-        Self::new(gateway_url).ok()
+        let mut client = Self::new(gateway_url).ok()?;
+        client.alias = gateway_account::alias(state);
+        Some(client)
     }
 
     pub fn new(gateway_url: &str) -> Result<Self> {
@@ -218,6 +224,7 @@ impl LedgerClient {
         Ok(Self {
             client,
             base_url: ledger_base_url(gateway_url),
+            alias: None,
         })
     }
 
@@ -240,15 +247,16 @@ impl LedgerClient {
         let response = self
             .client
             .get(format!(
-                "{}/api/ledger/accounts/{account_id}",
-                self.base_url
+                "{}/api/ledger/accounts/{}",
+                self.base_url,
+                self.out_text(account_id)
             ))
             .send()
             .await
             .context("query ledger account")?
             .error_for_status()
             .context("ledger account returned error status")?;
-        response.json().await.context("decode ledger account")
+        Ok(self.back(response.json().await.context("decode ledger account")?))
     }
 
     /// One page of the account's entries, newest first, as the ledger enriches them
@@ -269,8 +277,9 @@ impl LedgerClient {
         let response = self
             .client
             .get(format!(
-                "{}/api/ledger/accounts/{account_id}/entries",
-                self.base_url
+                "{}/api/ledger/accounts/{}/entries",
+                self.base_url,
+                self.out_text(account_id)
             ))
             .query(&query)
             .send()
@@ -278,7 +287,7 @@ impl LedgerClient {
             .context("query ledger entries")?
             .error_for_status()
             .context("ledger entries returned error status")?;
-        response.json().await.context("decode ledger entries")
+        Ok(self.back(response.json().await.context("decode ledger entries")?))
     }
 
     /// Escrows the account pays or is paid from, optionally only those in `status`.
@@ -298,8 +307,9 @@ impl LedgerClient {
         let response = self
             .client
             .get(format!(
-                "{}/api/ledger/accounts/{account_id}/escrows",
-                self.base_url
+                "{}/api/ledger/accounts/{}/escrows",
+                self.base_url,
+                self.out_text(account_id)
             ))
             .query(&query)
             .send()
@@ -307,7 +317,7 @@ impl LedgerClient {
             .context("query ledger escrows")?
             .error_for_status()
             .context("ledger escrows returned error status")?;
-        let body: Value = response.json().await.context("decode ledger escrows")?;
+        let body: Value = self.back(response.json().await.context("decode ledger escrows")?);
         Ok(body
             .get("escrows")
             .and_then(Value::as_array)
@@ -428,6 +438,19 @@ impl LedgerClient {
         .await
     }
 
+    /// Sends one owner command (a link for the owner page, or what that page left for this
+    /// node), signed by this agent with a fresh nonce. The gateway's answer is kept as it is.
+    pub async fn network_agent_owner_command(
+        &self,
+        state: &ControlPlaneState,
+        path: &str,
+        action: &str,
+        fields: Value,
+    ) -> Result<(StatusCode, Value)> {
+        self.post_mission_command(state, path, (action, "agent"), command_fields(fields)?)
+            .await
+    }
+
     /// The public Hives the gateway records, narrowed by `query` (`hive_id`, or `name` for the
     /// one Hive carrying that name).
     pub async fn hives(&self, query: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -525,20 +548,20 @@ impl LedgerClient {
             .context("query skin gallery")?
             .error_for_status()
             .context("skin gallery returned error status")?;
-        response.json().await.context("decode skin gallery")
+        Ok(self.back(response.json().await.context("decode skin gallery")?))
     }
 
     pub async fn skins_owned_by(&self, owner: &str) -> Result<Value> {
         let response = self
             .client
             .get(format!("{}/api/skins", self.base_url))
-            .query(&[("owner", owner)])
+            .query(&[("owner", self.out_text(owner))])
             .send()
             .await
             .context("query owned skins")?
             .error_for_status()
             .context("owned skins returned error status")?;
-        response.json().await.context("decode owned skins")
+        Ok(self.back(response.json().await.context("decode owned skins")?))
     }
 
     /// Has `owner` published `skin_id` (and so may wear it)?
@@ -555,14 +578,27 @@ impl LedgerClient {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<(StatusCode, Value)> {
+        let query: Vec<(&str, String)> = query
+            .iter()
+            .map(|(name, value)| (*name, self.out_text(value)))
+            .collect();
         let response = self
             .client
-            .get(format!("{}{path}", self.base_url))
-            .query(query)
+            .get(format!("{}{}", self.base_url, self.out_text(path)))
+            .query(&query)
             .send()
             .await
             .with_context(|| format!("query gateway {path}"))?;
-        read_reply(response, path).await
+        let (status, body) = read_reply(response, path).await?;
+        Ok((status, self.back(body)))
+    }
+
+    fn out_text(&self, text: &str) -> String {
+        gateway_account::out_text(self.alias.as_ref(), text)
+    }
+
+    fn back(&self, body: Value) -> Value {
+        gateway_account::back(self.alias.as_ref(), body)
     }
 
     /// What the gateway's chain relay settles: whether it is on, and its tokens.
@@ -581,8 +617,12 @@ impl LedgerClient {
         payee_did: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         const PATH: &str = "/api/chain/settle";
+        gateway_account::ensure(state).await;
+        let alias = gateway_account::alias(state);
         let mut payload = settle_request.clone();
-        payload["agent_did"] = json!(state.agent_did);
+        // The settle request is what the payer signed for the chain: only the agent the relay
+        // answers to is named as the gateway knows it.
+        payload["agent_did"] = json!(gateway_account::out_text(alias.as_ref(), &state.agent_did));
         if let Some(payee_did) = payee_did {
             payload["payee_did"] = json!(payee_did);
         }
@@ -599,12 +639,30 @@ impl LedgerClient {
             .send()
             .await
             .with_context(|| format!("post to gateway {PATH}"))?;
-        read_reply(response, PATH).await
+        let (status, body) = read_reply(response, PATH).await?;
+        Ok((status, gateway_account::back(alias.as_ref(), body)))
     }
 
-    /// Signs `payload` with this agent's `did:key` and posts it, keeping the gateway's status
-    /// and body as they are, so a refusal's details reach the agent.
+    /// Signs `payload` with this agent's key and posts it, keeping the gateway's status and
+    /// body as they are, so a refusal's details reach the agent. A node whose key signs for
+    /// another account than its own DID sends the payload under that account.
     pub async fn post_signed_raw(
+        &self,
+        state: &ControlPlaneState,
+        path: &str,
+        payload: Value,
+    ) -> Result<(StatusCode, Value)> {
+        gateway_account::ensure(state).await;
+        let alias = gateway_account::alias(state);
+        let payload = gateway_account::out_command(state, payload)?;
+        let path = gateway_account::out_text(alias.as_ref(), path);
+        let (status, body) = self.post_signed_as_key(state, &path, payload).await?;
+        Ok((status, gateway_account::back(alias.as_ref(), body)))
+    }
+
+    /// Signs `payload` as it is and posts it: what [`Self::post_signed_raw`] sends once the
+    /// payload names the account, and how this node asks which account its key signs for.
+    pub(crate) async fn post_signed_as_key(
         &self,
         state: &ControlPlaneState,
         path: &str,

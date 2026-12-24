@@ -1,3 +1,4 @@
+use crate::gateway_account;
 use crate::routes::client_api::{SignedPublicClientSnapshot, build_signed_public_client_snapshot};
 use crate::state::{ClientExportQuery, ControlPlaneState, StreamEvent};
 use anyhow::{Context, Result};
@@ -168,19 +169,48 @@ fn private_non_push_decision(payload: &Value, identity_field: &str) -> GatewayDi
     }
 }
 
+/// The event of a node whose key signs for another account than its own DID, as the gateway
+/// takes it: its heartbeat and its own Space presence go under the account. Everything else
+/// is what this node told the network and stays as it was signed there.
+fn as_the_gateway_knows_it(state: &ControlPlaneState, event: &StreamEvent) -> Result<StreamEvent> {
+    let alias = gateway_account::alias(state);
+    let mut event = event.clone();
+    match event.kind.as_str() {
+        "node.presence.heartbeat" => {
+            event.payload = gateway_account::out(alias.as_ref(), event.payload);
+        }
+        "space.presence.updated" => {
+            if let Ok(signed) = serde_json::from_value(event.payload.clone()) {
+                event.payload =
+                    serde_json::to_value(gateway_account::presence_for_gateway(state, signed)?)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(event)
+}
+
 pub fn build_signed_node_event(
     state: &ControlPlaneState,
     event: &StreamEvent,
 ) -> Result<Option<SignedGatewayNodeEvent>> {
+    let renamed;
+    let event = if gateway_account::alias(state).is_some() {
+        renamed = as_the_gateway_knows_it(state, event)?;
+        &renamed
+    } else {
+        event
+    };
     let Some(plan) = plan_stream_event(event) else {
         return Ok(None);
     };
+    let account = gateway_account::account(state);
     let seq = state.next_gateway_event_seq();
     let payload = GatewayNodeEventPayload {
-        event_id: format!("{}:{seq}", state.agent_did),
-        node_id: state.agent_did.clone(),
+        event_id: format!("{account}:{seq}"),
+        node_id: account.clone(),
         public_key: state.identity.public_key.clone(),
-        signer_agent_did: state.identity.agent_did.clone(),
+        signer_agent_did: account,
         seq,
         timestamp: event.timestamp,
         data_kind: plan.data_kind,
@@ -238,6 +268,7 @@ pub async fn push_signed_snapshot(
     state: &ControlPlaneState,
     query: &ClientExportQuery,
 ) -> Result<SignedPublicClientSnapshot> {
+    gateway_account::ensure(state).await;
     let snapshot = build_signed_public_client_snapshot(state, query).await?;
     client
         .post(normalized_gateway_snapshot_ingest_url(gateway_url))

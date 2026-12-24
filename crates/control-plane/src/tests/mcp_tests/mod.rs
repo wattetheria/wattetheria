@@ -129,6 +129,7 @@ mod hunt;
 mod identity;
 mod leaderboard;
 mod missions;
+mod network_agent_owner;
 mod payments;
 mod protocol;
 mod receipts;

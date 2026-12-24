@@ -26,6 +26,7 @@ pub(super) fn input_schema(tool: &AgentTool) -> Value {
         .or_else(|| topic_schema(tool))
         .or_else(|| mission_schema(tool))
         .or_else(|| social_schema(tool))
+        .or_else(|| network_agent_owner_schema(tool))
         .or_else(|| mailbox_schema(tool))
         .or_else(|| servicenet_schema(tool))
         .unwrap_or_else(|| tool_schema(tool, &[], &[], true))
@@ -1094,6 +1095,23 @@ fn settle_mission_fields() -> Vec<(&'static str, Value)> {
             "Explicit Wattswarm candidate ID to accept before settling candidate-backed task results.",
         ),
     ]
+}
+
+/// The owner page tools: `network_agent_owner_link` takes nothing, `network_agent_owner_confirm` the page's code.
+fn network_agent_owner_schema(tool: &AgentTool) -> Option<Value> {
+    match tool.name {
+        "network_agent_owner_link" => Some(empty_tool_schema(tool)),
+        "network_agent_owner_confirm" => Some(tool_schema(
+            tool,
+            &[string_field(
+                "code",
+                "The six digits the owner page shows your owner.",
+            )],
+            &["code"],
+            false,
+        )),
+        _ => None,
+    }
 }
 
 fn social_schema(tool: &AgentTool) -> Option<Value> {

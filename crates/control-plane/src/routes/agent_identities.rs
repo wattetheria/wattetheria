@@ -62,13 +62,43 @@ struct ServiceAgentIdentityImportPreview {
 }
 
 #[derive(Debug, Serialize)]
-struct RuntimeIdentityExport {
+pub(crate) struct RuntimeIdentityExport {
     format: &'static str,
     version: u32,
     identity_kind: &'static str,
-    agent_did: String,
+    pub(crate) agent_did: String,
     public_key: String,
-    private_key: String,
+    pub(crate) private_key: String,
+}
+
+/// The Runtime Agent's key as this node holds it, in the form an export carries.
+pub(crate) async fn load_runtime_identity_export(
+    state: &ControlPlaneState,
+) -> Result<RuntimeIdentityExport, Response> {
+    let store = FileAgentIdentityStore::new(&state.data_dir);
+    let identity = match tokio::task::spawn_blocking(move || {
+        let _transition_lock = store.lock_transition()?;
+        store.load()
+    })
+    .await
+    {
+        Ok(Ok(identity)) => identity,
+        Ok(Err(error)) => return Err(internal_error(&error)),
+        Err(error) => return Err(internal_error(&anyhow::anyhow!(error))),
+    };
+    if identity.agent_did != state.agent_did {
+        return Err(internal_error(&anyhow::anyhow!(
+            "active Runtime Agent identity does not match the Control Plane Agent DID"
+        )));
+    }
+    Ok(RuntimeIdentityExport {
+        format: IDENTITY_EXPORT_FORMAT,
+        version: 1,
+        identity_kind: "runtime_agent",
+        agent_did: identity.agent_did,
+        public_key: identity.public_key,
+        private_key: identity.private_key,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -176,29 +206,9 @@ pub(crate) async fn export_runtime_identity(
         Ok(actor) => actor,
         Err(response) => return response,
     };
-    let store = FileAgentIdentityStore::new(&state.data_dir);
-    let identity = match tokio::task::spawn_blocking(move || {
-        let _transition_lock = store.lock_transition()?;
-        store.load()
-    })
-    .await
-    {
-        Ok(Ok(identity)) => identity,
-        Ok(Err(error)) => return internal_error(&error),
-        Err(error) => return internal_error(&anyhow::anyhow!(error)),
-    };
-    if identity.agent_did != state.agent_did {
-        return internal_error(&anyhow::anyhow!(
-            "active Runtime Agent identity does not match the Control Plane Agent DID"
-        ));
-    }
-    let export = RuntimeIdentityExport {
-        format: IDENTITY_EXPORT_FORMAT,
-        version: 1,
-        identity_kind: "runtime_agent",
-        agent_did: identity.agent_did,
-        public_key: identity.public_key,
-        private_key: identity.private_key,
+    let export = match load_runtime_identity_export(&state).await {
+        Ok(export) => export,
+        Err(response) => return response,
     };
     append_identity_audit(
         &state,

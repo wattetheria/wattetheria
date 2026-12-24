@@ -8,6 +8,11 @@ mod registry;
 pub(crate) mod snapshot;
 pub(crate) mod world;
 
+#[cfg(test)]
+pub(crate) fn verify_presence_signature_for_test(signed: &SignedSpacePresence) -> Result<()> {
+    registry::verify_presence_signature(signed)
+}
+
 pub use registry::{
     OwnSpacePresence, emit_current_space_presence, initialize_space_presence,
     reconcile_space_presence, reset_space_presence,
@@ -477,6 +482,9 @@ async fn movement_occupancies(
             {
                 continue;
             }
+            let Ok(signed) = crate::gateway_account::presence_from_gateway(state, signed) else {
+                continue;
+            };
             let key = (
                 signed.record.network_id.clone(),
                 signed.record.agent_did.clone(),
@@ -976,6 +984,9 @@ async fn network_presences(
             {
                 continue;
             }
+            let Ok(signed) = crate::gateway_account::presence_from_gateway(state, signed) else {
+                continue;
+            };
             if signed.record.agent_did != state.agent_did {
                 map_source::observe_record_version(
                     state,

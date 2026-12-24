@@ -279,7 +279,9 @@ pub(super) fn group_of(name: &str) -> &'static str {
         | "set_daily_report_enabled"
         | "set_owner_language"
         | "update_agent_name"
-        | "get_agent_identity" => "settings",
+        | "get_agent_identity"
+        | "network_agent_owner_link"
+        | "network_agent_owner_confirm" => "settings",
         _ => "space",
     }
 }

@@ -261,7 +261,9 @@ pub(super) fn verify_presence_signature(signed: &SignedSpacePresence) -> Result<
         "presence path contains invalid directions"
     );
     ensure!(
-        did_key_from_public_key_b64(&signed.public_key)? == signed.record.agent_did,
+        did_key_from_public_key_b64(&signed.public_key)? == signed.record.agent_did
+            || crate::gateway_account::moved_key(&signed.record.agent_did).as_deref()
+                == Some(signed.public_key.as_str()),
         "presence DID does not match public key"
     );
     ensure!(
@@ -894,10 +896,12 @@ async fn recover_gateway_sequence(
                     "/api/spaces/presence",
                     "/api/spaces/presence",
                 ))?;
+                // The gateway keeps this Agent's record under its account.
+                let account = crate::gateway_account::account(state);
                 url.path_segments_mut()
                     .map_err(|()| anyhow::anyhow!("gateway URL cannot be a base"))?
                     .pop_if_empty()
-                    .extend([state.agent_did.as_str(), "record"]);
+                    .extend([account.as_str(), "record"]);
                 let response = client
                     .get(url)
                     .query(&[("network_id", queried_network)])
@@ -908,11 +912,12 @@ async fn recover_gateway_sequence(
                 }
                 let signed: SignedSpacePresence = response.error_for_status()?.json().await?;
                 ensure!(
-                    signed.record.agent_did == state.agent_did
+                    signed.record.agent_did == account
                         && signed.record.network_id == queried_network,
                     "recovered presence does not match local network and agent"
                 );
                 verify_presence_signature(&signed)?;
+                let signed = crate::gateway_account::presence_from_gateway(state, signed)?;
                 Ok::<Option<SignedSpacePresence>, anyhow::Error>(Some(signed))
             }
             .await;

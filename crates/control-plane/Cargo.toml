@@ -38,6 +38,8 @@ reqwest.workspace = true
 reqwest-a2a.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+curve25519-dalek = "4"
 rand.workspace = true
 standardwebhooks = "=1.0.1"
 subtle = "2.6"

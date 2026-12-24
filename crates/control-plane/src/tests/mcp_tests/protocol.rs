@@ -60,6 +60,8 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "list_agent_dm_messages",
     "send_agent_dm_message",
     "get_agent_identity",
+    "network_agent_owner_link",
+    "network_agent_owner_confirm",
     "update_agent_name",
     "get_watt_balance",
     "list_watt_ledger_entries",

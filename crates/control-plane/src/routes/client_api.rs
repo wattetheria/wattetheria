@@ -697,13 +697,34 @@ pub async fn build_signed_public_client_snapshot(
         agent_did: query.agent_did.clone(),
         public_id: query.public_id.clone(),
     };
-    let snapshot = build_public_client_snapshot(state, query, &public_id_query).await?;
+    let mut snapshot = build_public_client_snapshot(state, query, &public_id_query).await?;
+    if let Some(alias) = crate::gateway_account::alias(state) {
+        under_the_account(state, &alias, &mut snapshot)?;
+    }
     let signature = state.sign_payload(&snapshot)?;
     Ok(SignedPublicClientSnapshot {
         payload: snapshot,
         signature,
-        signer_agent_did: state.identity.agent_did.clone(),
+        signer_agent_did: crate::gateway_account::account(state),
     })
+}
+
+/// The snapshot of a node whose key signs for another account than its own DID: who it is
+/// from, its heartbeat and its own Space presence go under the account. Everything else is
+/// what this node told the network and stays as it was signed there.
+fn under_the_account(
+    state: &ControlPlaneState,
+    alias: &crate::gateway_account::Alias,
+    snapshot: &mut PublicClientSnapshot,
+) -> anyhow::Result<()> {
+    snapshot.node_id = alias.out_text(&snapshot.node_id);
+    snapshot.node_presence =
+        crate::gateway_account::out_typed(Some(alias), snapshot.node_presence.take())?;
+    snapshot.space_presences = std::mem::take(&mut snapshot.space_presences)
+        .into_iter()
+        .map(|signed| crate::gateway_account::presence_for_gateway(state, signed))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(())
 }
 
 pub async fn push_signed_public_client_snapshot(

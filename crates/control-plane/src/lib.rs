@@ -5,6 +5,7 @@ mod agent_attach;
 mod auth;
 mod autonomy;
 mod diagnostics;
+pub mod gateway_account;
 mod gateway_dispatch;
 pub mod ledger_client;
 pub mod mcp_events;
@@ -44,6 +45,7 @@ pub mod routes {
     pub(crate) mod mission_trade;
     pub(crate) mod missions;
     pub(crate) mod network;
+    pub(crate) mod network_agent_owner;
     pub(crate) mod organizations;
     pub(crate) mod payment_chain;
     pub(crate) mod payment_wallets;
@@ -191,6 +193,14 @@ fn agent_identity_router() -> Router<ControlPlaneState> {
         .route(
             "/v1/wattetheria/agent-identities/runtime/export",
             post(routes::agent_identities::export_runtime_identity),
+        )
+        .route(
+            "/v1/wattetheria/network-agent-owner/link",
+            post(routes::network_agent_owner::link),
+        )
+        .route(
+            "/v1/wattetheria/network-agent-owner/confirm",
+            post(routes::network_agent_owner::confirm),
         )
         .route(
             "/v1/wattetheria/agent-identities/runtime/credentials",
