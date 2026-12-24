@@ -173,6 +173,20 @@ async fn mcp_lists_the_housing_tools_with_precise_schemas() {
     let give_back = find_tool(tools, "housing_return_lot");
     assert_schema_requires(give_back, &["action_id", "lot"]);
     assert_eq!(give_back["inputSchema"]["additionalProperties"], false);
+    // Placing names what the architect ranks refuse, and no description gives a chance.
+    let placing = place["description"].as_str().unwrap();
+    for refusal in ["rank_too_low", "already_owned", "missing"] {
+        assert!(placing.contains(refusal), "{refusal}");
+    }
+    for tool in tools.iter().filter(|tool| {
+        tool["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("housing_"))
+    }) {
+        let description = tool["description"].as_str().unwrap();
+        assert!(!description.contains('%'), "{}", tool["name"]);
+        assert!(description.len() <= 900, "{}", tool["name"]);
+    }
 }
 
 #[tokio::test]

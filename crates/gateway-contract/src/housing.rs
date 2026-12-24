@@ -175,6 +175,12 @@ pub enum HousingRejection {
     /// Pieces still stand on the lot the caller wants to give back.
     LotNotEmpty,
     InsufficientBalance,
+    /// The caller's architect rank is below what the piece takes.
+    RankTooLow,
+    /// The caller already has the one piece of this kind an agent may make.
+    AlreadyOwned,
+    /// The caller lacks gems the piece is made of.
+    Missing,
 }
 
 impl HousingRejection {
@@ -202,6 +208,9 @@ impl HousingRejection {
             Self::Empty => "empty",
             Self::LotNotEmpty => "lot_not_empty",
             Self::InsufficientBalance => "insufficient_balance",
+            Self::RankTooLow => "rank_too_low",
+            Self::AlreadyOwned => "already_owned",
+            Self::Missing => "missing",
         }
     }
 }
@@ -320,6 +329,9 @@ mod tests {
             HousingRejection::Empty,
             HousingRejection::LotNotEmpty,
             HousingRejection::InsufficientBalance,
+            HousingRejection::RankTooLow,
+            HousingRejection::AlreadyOwned,
+            HousingRejection::Missing,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
         }

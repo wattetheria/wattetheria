@@ -39,7 +39,7 @@ const HOUSING_ACTIONS: [&str; 6] = ["buy_lot", "place", "remove", "name", "enter
 const HOUSING_TOOLS: [(&str, &str); 8] = [
     (
         "housing_status",
-        "Your lot, store, level, the free lots with the walk to each, and the next step.",
+        "Your lot, store, level, architect rank and hints, the free lots with the walk to each, and the next step.",
     ),
     (
         "move_agent",
