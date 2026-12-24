@@ -29,9 +29,7 @@ if ! git diff --cached --quiet -- \
     exit 1
   fi
 
-  rustup update stable
-  rustup component add clippy rustfmt --toolchain stable
-
-  cargo +stable fmt --all -- --check
-  cargo +stable clippy --workspace --all-targets -- -D warnings
+  # The Rust version is the one rust-toolchain.toml names; nothing is updated here.
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
 fi
