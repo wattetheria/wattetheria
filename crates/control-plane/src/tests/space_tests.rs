@@ -13,6 +13,7 @@ mod reentry_last;
 mod reset_conflicts;
 mod restart_network;
 mod rolling_mapless;
+mod room;
 mod sequence_recovery;
 mod skins;
 mod target_movement;

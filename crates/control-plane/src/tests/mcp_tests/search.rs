@@ -69,6 +69,7 @@ async fn the_address_picks_the_whole_list_or_the_short_one() {
         names(&short),
         [
             "space_info",
+            "list_spaces",
             "enter_space",
             "leave_space",
             "list_places",

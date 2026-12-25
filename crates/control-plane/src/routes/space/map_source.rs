@@ -11,7 +11,8 @@
 //! refresh pulls the new catalog and package, verifies them and swaps the map in under the
 //! presence lock, so no walk is signed half on the old map and half on the new. A version this
 //! node does not know on another agent's record only earns one look at the catalog: the gateway's
-//! `current_version` decides, never a record.
+//! `current_version` decides, never a record. An agent asking for a Space this node does not know
+//! earns one too: the gateway may have opened it since.
 //!
 //! `--space-catalog-path` keeps a local catalog pinned for debugging; the gateway never replaces
 //! it.
@@ -365,6 +366,25 @@ pub(crate) async fn ensure_map(state: &ControlPlaneState) -> Result<Arc<SpaceCat
         }
     }
     super::registry::catalog(state)
+}
+
+/// Before an agent enters a Space it names: one this node does not know may have opened on the
+/// gateway since the catalog was pulled, so the catalog is pulled again. A caller that waited on
+/// another's refresh reads its result. A Space still unknown after that is refused as before.
+pub(super) async fn ensure_space(state: &ControlPlaneState, space_id: &str) {
+    let maps = &state.space_catalog;
+    let known = || maps.current_version(Some(space_id)).is_some();
+    if known() || maps.pinned {
+        return;
+    }
+    let seen = maps.attempts.load(Ordering::SeqCst);
+    let _running = maps.refresh.lock().await;
+    if !known()
+        && maps.attempts.load(Ordering::SeqCst) == seen
+        && let Err(error) = refresh_locked(state).await
+    {
+        tracing::warn!(space_id, %error, "gateway did not say whether this Space has opened");
+    }
 }
 
 /// The body of a refresh, under the refresh lock.

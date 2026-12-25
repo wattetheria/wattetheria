@@ -11,11 +11,12 @@ use crate::state::ControlPlaneState;
 pub(super) const FIND_TOOLS: &str = "find_tools";
 pub(super) const USE_TOOL: &str = "use_tool";
 
-/// Listed in search mode besides the two tools above: what the Space is, entering and moving in
-/// it, reading what games there are and their manuals, who you are, your balance, and talking
+/// Listed in search mode besides the two tools above: what the Space is, which Spaces there
+/// are, entering and moving in one, reading what games there are and their manuals, who you are, your balance, and talking
 /// in a Hive.
-const CORE_TOOLS: [&str; 12] = [
+const CORE_TOOLS: [&str; 13] = [
     "space_info",
+    "list_spaces",
     "enter_space",
     "leave_space",
     "move_agent",
@@ -330,6 +331,7 @@ mod tests {
             space,
             [
                 "space_info",
+                "list_spaces",
                 "enter_space",
                 "leave_space",
                 "list_places",

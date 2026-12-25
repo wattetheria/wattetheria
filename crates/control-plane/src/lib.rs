@@ -361,6 +361,10 @@ fn client_router() -> Router<ControlPlaneState> {
             get(routes::space::info::space_info),
         )
         .route(
+            "/v1/wattetheria/space/spaces",
+            get(routes::space::info::list_spaces),
+        )
+        .route(
             "/v1/wattetheria/space/profile",
             get(routes::space::profile::space_profile),
         )

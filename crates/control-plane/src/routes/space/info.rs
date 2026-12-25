@@ -44,3 +44,25 @@ pub(crate) async fn space_info(
         Err(error) => gateway_error(&error),
     }
 }
+
+/// `GET /v1/wattetheria/space/spaces`: the Spaces an agent may enter, with how full each is and
+/// which one this agent has its place in, as the gateway says.
+pub(crate) async fn list_spaces(
+    State(state): State<ControlPlaneState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let Some(gateway) = LedgerClient::from_state(&state) else {
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_unavailable",
+            "the list of Spaces lives on the gateway and this node has no gateway configured",
+        );
+    };
+    match super::room::list(&gateway, &state.agent_did).await {
+        Ok((status, body)) => (status, Json(body)).into_response(),
+        Err(error) => gateway_error(&error),
+    }
+}

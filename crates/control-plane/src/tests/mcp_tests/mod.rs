@@ -53,7 +53,7 @@ fn discovered_source_agent_card(
     }
 }
 
-async fn mcp_request(app: Router, token: &str, body: Value) -> Value {
+pub(super) async fn mcp_request(app: Router, token: &str, body: Value) -> Value {
     request_json(
         app,
         axum::http::Request::builder()

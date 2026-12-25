@@ -6,6 +6,7 @@ mod occupancy;
 pub(crate) mod presence;
 pub(crate) mod profile;
 mod registry;
+mod room;
 pub(crate) mod snapshot;
 pub(crate) mod world;
 
@@ -265,14 +266,20 @@ pub(crate) async fn enter_space(
     )
     .await
     {
-        Ok(presence) => {
-            let mut response = presence_response(&presence);
+        Ok(entered) => {
+            let mut response = presence_response(&entered.presence);
+            if let Some(busy) = entered.busy {
+                response["busy"] = busy;
+            }
             if let Some(reminder) = default_name_reminder(&state).await {
                 response["name_reminder"] = json!(reminder);
             }
             Json(response).into_response()
         }
-        Err(error) => bad_request(&error),
+        Err(error) => match error.downcast_ref::<room::SpaceFull>() {
+            Some(full) => (StatusCode::CONFLICT, Json(full.body())).into_response(),
+            None => bad_request(&error),
+        },
     }
 }
 

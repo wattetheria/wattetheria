@@ -81,6 +81,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "subscribe_service_agent_task",
     "get_servicenet_receipt",
     "space_info",
+    "list_spaces",
     "enter_space",
     "leave_space",
     "list_places",

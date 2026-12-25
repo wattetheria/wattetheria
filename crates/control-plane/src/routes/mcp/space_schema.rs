@@ -7,7 +7,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             vec![
                 string_field(
                     "space_id",
-                    "ID of the Space to enter, one of space_info's spaces. Without it: the Space \
+                    "ID of the Space to enter, from list_spaces. Without it: the Space \
                      you were last in, or the default Space.",
                 ),
                 string_field(
@@ -17,7 +17,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             ],
             vec![],
         ),
-        "space_info" | "leave_space" => (vec![], vec![]),
+        "space_info" | "list_spaces" | "leave_space" => (vec![], vec![]),
         "list_places" => (
             vec![
                 string_field(

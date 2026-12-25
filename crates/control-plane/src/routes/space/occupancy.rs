@@ -54,9 +54,12 @@ pub(super) async fn search(
             .await?
     };
     let tiles = candidates(package, anchor, place).map_err(|error| bad_request(&error))?;
-    let mut records = reader.nearby(&tiles, None).await;
+    // A second gateway can supersede a walk with a newer one outside this window.
+    let vacancy = (state.gateway_urls.len() == 1 && (2..=OCCUPANCY_BATCH).contains(&tiles.len()))
+        .then_some(anchor);
+    let mut records = reader.nearby(&tiles, None, vacancy).await;
     if place.is_none() && records.is_none() {
-        records = reader.nearby(&tiles, Some(network)).await;
+        records = reader.nearby(&tiles, Some(network), vacancy).await;
     }
     Ok(Search {
         space_id: package.space_id.clone(),
@@ -92,7 +95,7 @@ pub(super) async fn occupants(
         now,
     };
     let mut latest = Latest::new();
-    for signed in reader.nearby(tiles, Some(network)).await? {
+    for signed in reader.nearby(tiles, Some(network), None).await? {
         remember(&mut latest, signed);
     }
     let own_active = reader.own(&mut latest).await;
@@ -133,7 +136,7 @@ pub(super) async fn agent(
         space_id: None,
         agent_dids: vec![agent_did.to_owned()],
     };
-    if !reader.fetch(&query, &mut latest).await {
+    if !reader.fetch(&query, &mut latest, None).await {
         return None;
     }
     Some(
@@ -235,7 +238,7 @@ impl Reader<'_> {
             space_id: None,
             agent_dids,
         };
-        self.fetch(&query, &mut latest).await;
+        self.fetch(&query, &mut latest, None).await;
         let signed = latest
             .get(&(self.network.to_owned(), target.to_owned()))
             .filter(|signed| self.visible(signed))
@@ -251,6 +254,7 @@ impl Reader<'_> {
         &self,
         tiles: &[[u32; 2]],
         network: Option<&str>,
+        vacancy: Option<[u32; 2]>,
     ) -> Option<Vec<SignedSpacePresence>> {
         let mut latest = Latest::new();
         for batch in tiles.chunks(OCCUPANCY_BATCH) {
@@ -261,7 +265,7 @@ impl Reader<'_> {
                 walk_speed: self.package.walk_speed,
                 at_ms: self.now,
             };
-            if !self.fetch(&query, &mut latest).await {
+            if !self.fetch(&query, &mut latest, vacancy).await {
                 return None;
             }
         }
@@ -280,7 +284,7 @@ impl Reader<'_> {
                     network_id: network.map(str::to_owned),
                     agent_dids: batch.to_vec(),
                 };
-                self.fetch(&query, &mut latest).await;
+                self.fetch(&query, &mut latest, None).await;
             }
         }
         Some(
@@ -297,7 +301,59 @@ impl Reader<'_> {
             && registry::validate_presence(self.package, signed).is_ok()
     }
 
-    async fn fetch(&self, query: &OccupancyQuery, latest: &mut Latest) -> bool {
+    /// Loads matter only when no reachable candidate is empty. Accept a shortened
+    /// answer only if every candidate is in the anchor's component and every
+    /// covering walk is independently valid. Otherwise read the complete list.
+    fn vacancy_witnesses(
+        &self,
+        anchor: [u32; 2],
+        tiles: &[[u32; 2]],
+        network: Option<&str>,
+        proofs: &[Value],
+    ) -> Option<Latest> {
+        if proofs.is_empty() || proofs.len() >= tiles.len() {
+            return None;
+        }
+        let mut latest = Latest::new();
+        let mut empty: HashSet<_> = tiles.iter().copied().collect();
+        for value in proofs {
+            let signed = SignedSpacePresence::deserialize(value).ok()?;
+            if network.is_some_and(|id| id != signed.record.network_id) {
+                return None;
+            }
+            let signed = verified_from_gateway(self.state, signed).ok()?;
+            let record = &signed.record;
+            if !self.visible(&signed)
+                || (record.network_id == self.network && record.agent_did == self.state.agent_did)
+            {
+                return None;
+            }
+            let current = record.tile_at(self.package.walk_speed, self.now);
+            let destination = record.tile_at(self.package.walk_speed, i64::MAX);
+            let newly_covered = empty.remove(&current);
+            if !empty.remove(&destination) && !newly_covered {
+                return None;
+            }
+            remember(&mut latest, signed);
+        }
+        if empty.is_empty() || latest.len() != proofs.len() {
+            return None;
+        }
+        let radius = self.package.movement_search_radius? as usize;
+        for &tile in tiles {
+            if self.package.path(anchor, tile).ok()?.len() > radius {
+                return None;
+            }
+        }
+        Some(latest)
+    }
+
+    async fn fetch(
+        &self,
+        query: &OccupancyQuery,
+        latest: &mut Latest,
+        vacancy: Option<[u32; 2]>,
+    ) -> bool {
         let mut available = false;
         let (space, network, agents) = match query {
             OccupancyQuery::Tiles {
@@ -317,23 +373,46 @@ impl Reader<'_> {
                 OCCUPANCY_PATH,
                 "/api/spaces/presence",
             );
-            let payload = async {
-                self.client
-                    .post(url)
+            let read = async |vacancies: bool| -> reqwest::Result<Value> {
+                let request = self.client.post(&url);
+                let request = if vacancies {
+                    request.query(&[("vacancies", true)])
+                } else {
+                    request
+                };
+                let payload = request
                     .json(query)
                     .send()
                     .await?
                     .error_for_status()?
                     .json::<Value>()
-                    .await
+                    .await?;
+                map_source::observe_gateway_version(
+                    self.state,
+                    space.map(String::as_str),
+                    payload.get("current_version").and_then(Value::as_str),
+                );
+                Ok(payload)
+            };
+            let Ok(mut payload) = read(vacancy.is_some()).await else {
+                continue;
+            };
+            if let (Some(anchor), OccupancyQuery::Tiles { tiles, .. }, Some(proofs)) = (
+                vacancy,
+                query,
+                payload.get("witnesses").and_then(Value::as_array),
+            ) {
+                if let Some(walks) =
+                    self.vacancy_witnesses(anchor, tiles, network.as_deref(), proofs)
+                {
+                    *latest = walks;
+                    return true;
+                }
+                let Ok(full) = read(false).await else {
+                    continue;
+                };
+                payload = full;
             }
-            .await;
-            let Ok(payload) = payload else { continue };
-            map_source::observe_gateway_version(
-                self.state,
-                space.map(String::as_str),
-                payload.get("current_version").and_then(Value::as_str),
-            );
             let Some(records) = payload.get("presences").and_then(Value::as_array) else {
                 continue;
             };

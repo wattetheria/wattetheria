@@ -433,7 +433,14 @@ pub async fn emit_current_space_presence(state: &ControlPlaneState) -> Result<()
 }
 
 pub async fn initialize_space_presence(state: &ControlPlaneState) -> Result<SignedSpacePresence> {
-    enter_configured_space(state, None, None).await
+    Ok(enter_configured_space(state, None, None).await?.presence)
+}
+
+/// An agent in its Space.
+pub(super) struct Entered {
+    pub presence: SignedSpacePresence,
+    /// What to tell an agent that came new into a busy Space while others are free.
+    pub busy: Option<serde_json::Value>,
 }
 
 #[expect(
@@ -444,8 +451,11 @@ pub(super) async fn enter_configured_space(
     state: &ControlPlaneState,
     requested: Option<&str>,
     portal_id: Option<&str>,
-) -> Result<SignedSpacePresence> {
+) -> Result<Entered> {
     super::map_source::ensure_map(state).await?;
+    if let Some(requested) = requested {
+        super::map_source::ensure_space(state, requested).await;
+    }
     let network = require_active_network(state).await?;
     let mut registry = state.own_space_presence.lock().await;
     let catalog = catalog(state)?;
@@ -490,8 +500,16 @@ pub(super) async fn enter_configured_space(
         && existing.record.avatar_id.is_some()
         && !sequence_conflicts(existing, &recovery.records)
     {
-        return Ok(existing.clone());
+        return Ok(Entered {
+            presence: existing.clone(),
+            busy: None,
+        });
     }
+    let busy = if active == Some(target.space_id.as_str()) {
+        None
+    } else {
+        super::room::ask(state, &target.space_id).await?
+    };
     let now = chrono::Utc::now().timestamp_millis();
     let mut seq = next_sequence(&registry, &network, &recovery.records)?;
     let mut records = Vec::new();
@@ -560,7 +578,10 @@ pub(super) async fn enter_configured_space(
     for record in &signed {
         emit_presence(state, record)?;
     }
-    signed.last().cloned().context("missing target presence")
+    Ok(Entered {
+        presence: signed.last().cloned().context("missing target presence")?,
+        busy,
+    })
 }
 
 pub(super) async fn leave_configured_space(

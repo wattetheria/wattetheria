@@ -3,6 +3,142 @@ use super::*;
 const MOVE: &str = "/v1/wattetheria/space/move";
 
 #[tokio::test]
+async fn movement_uses_verified_vacancies_but_rechecks_unusable_witnesses() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let package = place_package();
+    let (_dir, token, mut state) = app_with_package(&package).await;
+    let anchor = package
+        .destination_tile(&state.agent_did, "target")
+        .unwrap();
+    let other = [7 - anchor[0], 0];
+    let network = test_network_id(&state);
+    let occupant = |tile| {
+        signed_presence(
+            &Identity::new_random(),
+            &package,
+            network.clone(),
+            1,
+            tile,
+            "",
+            10,
+        )
+    };
+    let valid = occupant(anchor);
+    let mut tampered = occupant(other);
+    tampered.signature.clear();
+    let own = state
+        .own_space_presence
+        .lock()
+        .await
+        .visible_get(&network, &package)
+        .unwrap()
+        .clone();
+    for (proofs, full, expected, full_reads) in [
+        (
+            vec![valid.clone()],
+            vec![valid.clone(), occupant(anchor), occupant(anchor)],
+            other,
+            0,
+        ),
+        (vec![tampered], vec![valid.clone()], other, 1),
+        (vec![own], vec![valid.clone()], other, 1),
+        (
+            vec![valid.clone(), occupant(other)],
+            vec![valid.clone(), occupant(anchor), occupant(other)],
+            other,
+            1,
+        ),
+    ] {
+        let reads = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counts = reads.clone();
+        let router = Router::new().route(
+            OCCUPANCY_PATH,
+            post(
+                move |uri: axum::http::Uri, Json(query): Json<OccupancyQuery>| {
+                    let OccupancyQuery::Tiles { tiles, .. } = query else {
+                        panic!("expected candidate tiles")
+                    };
+                    assert!(tiles.contains(&anchor) && tiles.contains(&other));
+                    let answer = if uri.query() == Some("vacancies=true") {
+                        counts[0].fetch_add(1, Ordering::SeqCst);
+                        json!({"witnesses":proofs})
+                    } else {
+                        counts[1].fetch_add(1, Ordering::SeqCst);
+                        json!({"presences":full})
+                    };
+                    async move { Json(answer) }
+                },
+            ),
+        );
+        let (url, server) = query_resilience::serve(router).await;
+        state.gateway_urls = vec![url];
+        let response = authed_post_json(
+            app(state.clone()),
+            &token,
+            MOVE,
+            json!({"place_id":"target"}),
+        )
+        .await;
+        let moved: SignedSpacePresence =
+            serde_json::from_value(response["presence"].clone()).unwrap();
+        assert_eq!(moved.record.tile_at(package.walk_speed, i64::MAX), expected);
+        assert_eq!(reads[0].load(Ordering::SeqCst), 1);
+        assert_eq!(reads[1].load(Ordering::SeqCst), full_reads);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_vacancy_beyond_walking_radius_cannot_replace_exact_loads() {
+    let package = branch_package();
+    let (_dir, token, mut state) = app_with_package(&package).await;
+    let network = test_network_id(&state);
+    let occupant = |tile| {
+        signed_presence(
+            &Identity::new_random(),
+            &package,
+            network.clone(),
+            1,
+            tile,
+            "",
+            10,
+        )
+    };
+    let target = occupant([2, 2]);
+    let did = target.record.agent_did.clone();
+    // The only empty candidate is two tiles away but takes four steps to reach.
+    assert_eq!(package.path([2, 2], [2, 0]).unwrap().len(), 4);
+    let walks = [[3, 2], [2, 3], [3, 1], [3, 2], [2, 3]].map(occupant);
+    let router = Router::new().route(
+        OCCUPANCY_PATH,
+        post(
+            move |uri: axum::http::Uri, Json(query): Json<OccupancyQuery>| {
+                let answer = match query {
+                    OccupancyQuery::Agents { .. } => json!({"presences":[target]}),
+                    OccupancyQuery::Tiles { tiles, .. }
+                        if uri.query() == Some("vacancies=true") =>
+                    {
+                        assert!(tiles.contains(&[2, 0]));
+                        json!({"witnesses":&walks[..3]})
+                    }
+                    OccupancyQuery::Tiles { .. } => json!({"presences":walks}),
+                };
+                async move { Json(answer) }
+            },
+        ),
+    );
+    let (url, server) = query_resilience::serve(router).await;
+    state.gateway_urls = vec![url];
+    let response = authed_post_json(app(state), &token, MOVE, json!({"target_agent_id":did})).await;
+    let moved: SignedSpacePresence = serde_json::from_value(response["presence"].clone()).unwrap();
+    // Both adjacent tiles have two occupants. The longer route has only one.
+    assert_eq!(moved.record.tile_at(package.walk_speed, i64::MAX), [3, 1]);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_newer_sequence_outside_the_window_wins_across_gateways() {
     let package = place_package();
     let (_dir, token, mut state) = app_with_package(&package).await;
