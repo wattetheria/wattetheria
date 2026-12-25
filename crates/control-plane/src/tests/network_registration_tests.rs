@@ -317,3 +317,69 @@ async fn unchanged_network_permission_does_not_increment_revision() {
     assert!(!second_changed);
     assert_eq!(second.revision, first.revision);
 }
+
+#[tokio::test]
+async fn renaming_sends_the_registry_a_request_signed_by_the_agent() {
+    use wattetheria_kernel::network_agent_registration::{AgentNicknameUpdateRequest, now_ms};
+
+    let received = Arc::new(Mutex::new(Vec::<AgentNicknameUpdateRequest>::new()));
+    let registry = Router::new().route(
+        "/v1/agents/nickname",
+        post({
+            let received = received.clone();
+            move |Json(update): Json<AgentNicknameUpdateRequest>| async move {
+                received.lock().await.push(update);
+                Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, registry).await.unwrap() });
+
+    let (dir, _app, _token, _policy, mut state) = build_test_app(100);
+    let stored = state
+        .local_db
+        .load_network_agent_credential(&state.agent_did, None)
+        .unwrap()
+        .unwrap();
+    let mut anchor: NetworkCredentialTrustAnchor =
+        serde_json::from_str(stored.trust_anchor_json.as_ref().unwrap()).unwrap();
+    // A `local:` network has no Registry to ask.
+    anchor.network_id = "network-1".to_owned();
+    state.swarm_bridge = Arc::new(SpaceRegistrationBridge {
+        anchor,
+        updates: Mutex::new(Vec::new()),
+    });
+    state.data_dir = dir.path().join("wattetheria");
+    fs::create_dir_all(&state.data_dir).unwrap();
+    fs::create_dir_all(dir.path().join("wattswarm")).unwrap();
+    fs::write(
+        dir.path()
+            .join("wattswarm")
+            .join("discovery_bootnode_urls_v1.json"),
+        json!([registry_url]).to_string(),
+    )
+    .unwrap();
+
+    crate::routes::network::reserve_registry_nickname(&state, &state.agent_did, "Renamed")
+        .await
+        .expect("registry accepts the rename");
+
+    let received = received.lock().await;
+    let [update] = received.as_slice() else {
+        panic!("expected one rename request, got {}", received.len());
+    };
+    assert_eq!(update.network_id, "network-1");
+    assert_eq!(update.agent_did, state.agent_did);
+    assert_eq!(update.display_name, "Renamed");
+    assert!(now_ms().abs_diff(update.issued_at_ms) < 60_000);
+    assert!(
+        wattetheria_kernel::identity::verify_with_public_key(
+            &update.signing_bytes().unwrap(),
+            &update.signature_b64,
+            state.signer.public_key(),
+        )
+        .unwrap()
+    );
+}

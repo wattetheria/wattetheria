@@ -13,8 +13,8 @@ use tokio::time::sleep;
 use uuid::Uuid;
 use wattetheria_kernel::audit::AuditEntry;
 use wattetheria_kernel::network_agent_registration::{
-    PERMISSION_STATUS_ACTIVE, REGISTRATION_PROTOCOL_VERSION, RegistrationRequest,
-    decode_credential, decode_request, load_network_permission_checkpoint,
+    AgentNicknameUpdateRequest, PERMISSION_STATUS_ACTIVE, REGISTRATION_PROTOCOL_VERSION,
+    RegistrationRequest, decode_credential, decode_request, load_network_permission_checkpoint,
     network_permission_is_active, network_permission_update, now_ms, request_signature_is_valid,
     set_membership_credential_status, store_membership_credential,
     update_network_permission_checkpoint,
@@ -790,11 +790,14 @@ pub(crate) async fn reserve_registry_nickname(
         .timeout(REGISTRY_REQUEST_TIMEOUT)
         .build()
         .context("build Registry nickname client")?;
-    let payload = json!({
-        "network_id": network_id,
-        "agent_did": agent_did,
-        "display_name": nickname,
-    });
+    let mut payload = AgentNicknameUpdateRequest {
+        network_id,
+        agent_did: agent_did.to_owned(),
+        display_name: nickname.to_owned(),
+        issued_at_ms: now_ms(),
+        signature_b64: String::new(),
+    };
+    payload.signature_b64 = state.signer.sign_bytes(&payload.signing_bytes()?)?;
     let mut last_error = None;
     for registry_base_url in registry_urls {
         let response = match client

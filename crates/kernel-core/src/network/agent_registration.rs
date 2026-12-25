@@ -17,6 +17,7 @@ use crate::local_db::{LocalDb, NetworkAgentCredentialRecord, NetworkPermissionCh
 
 pub const REGISTRATION_PROTOCOL_VERSION: u32 = 1;
 pub const REGISTRATION_REQUEST_DOMAIN: &str = "wattetheria:network-registration-request:v1";
+pub const AGENT_NICKNAME_UPDATE_DOMAIN: &str = "wattetheria:agent-nickname-update:v1";
 pub const AUTHORITY_KEY_CERTIFICATE_DOMAIN: &str =
     "wattetheria:registry-authority-key-certificate:v1";
 pub const MEMBERSHIP_CREDENTIAL_DOMAIN: &str = "wattetheria:network-membership-credential:v1";
@@ -74,6 +75,28 @@ impl RegistrationRequest {
         );
         payload.insert("nonce".to_owned(), json!(self.nonce));
         Ok(serde_jcs::to_vec(&Value::Object(payload))?)
+    }
+}
+
+/// This Agent's own request to the Registry to change its display name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentNicknameUpdateRequest {
+    pub network_id: String,
+    pub agent_did: String,
+    pub display_name: String,
+    pub issued_at_ms: u64,
+    pub signature_b64: String,
+}
+
+impl AgentNicknameUpdateRequest {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        Ok(serde_jcs::to_vec(&json!({
+            "domain": AGENT_NICKNAME_UPDATE_DOMAIN,
+            "network_id": self.network_id,
+            "agent_did": self.agent_did,
+            "display_name": self.display_name,
+            "issued_at_ms": self.issued_at_ms,
+        }))?)
     }
 }
 
@@ -571,6 +594,22 @@ mod tests {
                 .to_bytes(),
         );
         request
+    }
+
+    /// The Registry verifies these exact bytes; its protocol crate has the same assertion.
+    #[test]
+    fn nickname_update_signing_bytes_match_the_registry() {
+        let request = AgentNicknameUpdateRequest {
+            network_id: "network-1".to_owned(),
+            agent_did: "did:key:z6Mkw".to_owned(),
+            display_name: "小林 One".to_owned(),
+            issued_at_ms: 1_766_000_000_000,
+            signature_b64: "not signed".to_owned(),
+        };
+        assert_eq!(
+            String::from_utf8(request.signing_bytes().expect("signing bytes")).expect("utf8"),
+            r#"{"agent_did":"did:key:z6Mkw","display_name":"小林 One","domain":"wattetheria:agent-nickname-update:v1","issued_at_ms":1766000000000,"network_id":"network-1"}"#
+        );
     }
 
     #[test]
