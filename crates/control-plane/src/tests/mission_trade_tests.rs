@@ -508,6 +508,89 @@ async fn a_pledge_carries_whatever_kind_and_grade_the_bag_named_to_the_gateway()
     );
 }
 
+#[tokio::test]
+async fn an_item_is_put_up_for_sale_and_its_claimer_pays_the_price() {
+    let node = trade_node(&[]).await;
+    let me = node.state.identity.agent_did.clone();
+    let sell = json!({"kind": "lot", "item": "the-ville:7", "units": 1, "price": 3000});
+    let sale = |name: &str, extra: Value| {
+        let mut arguments = json!({
+            "title": name,
+            "description": "One small lot, empty.",
+            "domain": "trade",
+            "scope": "in_world",
+            "payload": {},
+            "sell": sell,
+        });
+        for (field, value) in extra.as_object().unwrap() {
+            arguments[field] = value.clone();
+        }
+        arguments
+    };
+    let published = node.tool("publish_mission", sale("Lot", json!({}))).await;
+    let mission_id = published["mission_id"].as_str().unwrap().to_owned();
+    assert_eq!(published["sell"], sell, "{published}");
+    assert_eq!(published["reward"], Value::Null, "{published}");
+    // The same sale asked for again is that mission; another price is another one.
+    let again = node.tool("publish_mission", sale("Lot", json!({}))).await;
+    assert_eq!(again["mission_id"], json!(mission_id), "{again}");
+    let mut dearer = sell.clone();
+    dearer["price"] = json!(3500);
+    let other = node
+        .tool("publish_mission", sale("Lot", json!({"sell": dearer})))
+        .await;
+    assert_ne!(other["mission_id"], json!(mission_id), "{other}");
+
+    let (status, claimed) = node.claim(&mission_id, &me).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    // It is handed in by paying, not with a result.
+    let (status, refused) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{mission_id}/complete"),
+            json!({"agent_did": me, "result": {"note": "mine"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "watts_required", "{refused}");
+
+    let paid = node
+        .tool("pledge_mission_watts", json!({"mission_id": mission_id}))
+        .await;
+    assert_eq!(paid["mission"]["gateway_status"], "completed", "{paid}");
+    assert_eq!(paid["mission"]["sell"], sell, "{paid}");
+    assert_eq!(paid["completion"]["status"], "completed", "{paid}");
+    let calls = node.calls("pledge_watts").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (&calls[0]["action"], &calls[0]["claimer"]),
+        (&json!("pledge_watts"), &json!(me))
+    );
+    let read = node.get_mission(json!({"mission_id": mission_id})).await;
+    assert_eq!(read["missions"][0]["sell"], sell, "{read}");
+    assert_eq!(read["missions"][0]["held"]["item"], "the-ville:7");
+
+    let (status, settled) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{mission_id}/settle"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(node.status(&mission_id).await, "settled");
+
+    // A mission that sells nothing has no price to pay.
+    let wanted = node.published("in_world", 60, None).await;
+    node.claim(&wanted, &me).await;
+    let (status, refused) = node
+        .post(
+            &format!("/v1/wattetheria/missions/{wanted}/pledge/watts"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "nothing_for_sale", "{refused}");
+}
+
 /// Every mission states the same facts in the same fields, however its record lays them out:
 /// `ours` published by this node, `far` by another.
 fn assert_the_same_facts_in_the_same_fields(ours: &Value, far: &Value) {

@@ -47,7 +47,7 @@ pub(super) type SharedMissionGateway = Arc<Mutex<MissionGateway>>;
 impl MissionGateway {
     /// The payloads of the commands of one action (`create_hive`, `subscribe`, `unsubscribe`,
     /// `post_message` on Hives; `publish`, `claims`, `approve`,
-    /// `reject_claim`, `withdraw_claim`, `pledge`, `deliver`, `reject`, `settle`, `cancel`, `participants`,
+    /// `reject_claim`, `withdraw_claim`, `pledge`, `pledge_watts`, `deliver`, `reject`, `settle`, `cancel`, `participants`,
     /// `start`, `finalize`), oldest first.
     pub(super) fn commands(&self, action: &str) -> Vec<Value> {
         self.commands
@@ -261,6 +261,23 @@ fn keep_hand_in_terms(record: &mut Value, payload: &Value) {
     }
 }
 
+/// What a mission sells is held from the moment it is published; one that sells nothing holds
+/// nothing yet.
+fn held_for_sale(sell: &Value, at: &str) -> Value {
+    if sell.is_null() {
+        return Value::Null;
+    }
+    json!({
+        "kind": sell["kind"],
+        "item": sell["item"],
+        "grade": sell["grade"],
+        "units": sell["units"],
+        "fee_bps": 500,
+        "pledged_at": at,
+        "confirm_deadline": null,
+    })
+}
+
 async fn publish(
     axum::extract::State(gateway): GatewayState,
     Json(body): Json<Value>,
@@ -347,7 +364,8 @@ async fn publish(
         "pledge_deadline": null,
         "result": null,
         "delivered_at": null,
-        "held": null,
+        "held": held_for_sale(&payload["sell"], &at),
+        "price": payload["sell"]["price"],
         "expires_at": payload["expires_at"],
         "settled_at": null,
         "ended_at": null,
@@ -445,6 +463,14 @@ async fn decide(
     .await
 }
 
+async fn pledge_watts(
+    state: GatewayState,
+    Path(mission_id): Path<String>,
+    body: Json<Value>,
+) -> axum::response::Response {
+    command(state, Path((mission_id, "pledge/watts".to_owned())), body).await
+}
+
 #[allow(clippy::too_many_lines)]
 async fn command(
     axum::extract::State(gateway): GatewayState,
@@ -458,6 +484,7 @@ async fn command(
         "claims/approve" => "approve_claim",
         "claims/reject" => "reject_claim",
         "claims/withdraw" => "withdraw_claim",
+        "pledge/watts" => "pledge_watts",
         other => other,
     };
     if payload["action"] != signed_for {
@@ -468,6 +495,7 @@ async fn command(
         "claims/approve" => "approve".to_owned(),
         "claims/reject" => "reject_claim".to_owned(),
         "claims/withdraw" => "withdraw_claim".to_owned(),
+        "pledge/watts" => "pledge_watts".to_owned(),
         other => other.to_owned(),
     };
     gateway.commands.push((action.clone(), payload.clone()));
@@ -619,6 +647,21 @@ async fn command(
             record["status"] = json!("completed");
             record["delivered_at"] = json!(at);
         }
+        "pledge_watts" => {
+            if record["claimer"] != payload["claimer"] {
+                return refused(StatusCode::FORBIDDEN, "not_the_claimer");
+            }
+            if record["price"].is_null() {
+                return conflict("nothing_for_sale");
+            }
+            if status != "claimed" {
+                return conflict("already_handed_in");
+            }
+            record["held"]["confirm_deadline"] =
+                json!((Utc::now() + chrono::Duration::days(1)).to_rfc3339());
+            record["status"] = json!("completed");
+            record["delivered_at"] = json!(at);
+        }
         "deliver" => {
             if collective {
                 return conflict("collective_mission");
@@ -628,6 +671,9 @@ async fn command(
             }
             let result = payload["result"].clone();
             match status.as_str() {
+                "claimed" if !record["price"].is_null() => {
+                    return conflict("watts_required");
+                }
                 "claimed" if result.is_null() => {
                     return conflict("delivery_required");
                 }
@@ -1039,6 +1085,10 @@ pub(super) fn mission_gateway_router(gateway: SharedMissionGateway) -> Router {
         .route("/api/missions/completed/{agent_did}", get(completed))
         .route("/api/missions/{mission_id}", get(get_one))
         .route("/api/missions/{mission_id}/claims/{decision}", post(decide))
+        .route(
+            "/api/missions/{mission_id}/pledge/watts",
+            post(pledge_watts),
+        )
         .route("/api/missions/{mission_id}/{action}", post(command))
         .with_state(gateway)
 }

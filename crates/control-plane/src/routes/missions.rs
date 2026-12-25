@@ -699,6 +699,11 @@ fn mission_task_inputs(
     {
         object.insert("reward".to_owned(), json!(reward));
     }
+    if let Some(sell) = mission.sell.as_ref()
+        && let Some(object) = inputs.as_object_mut()
+    {
+        object.insert("sell".to_owned(), json!(sell));
+    }
     insert_mission_assignee(&mut inputs, mission);
     inputs
 }
@@ -773,6 +778,11 @@ fn mission_announce_command(
         && let Some(object) = summary.as_object_mut()
     {
         object.insert("reward".to_owned(), json!(reward));
+    }
+    if let Some(sell) = mission.sell.as_ref()
+        && let Some(object) = summary.as_object_mut()
+    {
+        object.insert("sell".to_owned(), json!(sell));
     }
     insert_mission_assignee(&mut summary, mission);
     SwarmTaskAnnounceCommand {
@@ -2054,6 +2064,7 @@ fn draft_mission(
         payload_with_settlement_delegation(body.payload, settlement_delegation),
         Some(state.public_geo_payload()),
     );
+    mission.sell = body.sell;
     mission.expires_at = body.expires_at;
     mission.acceptance_criteria = body.acceptance_criteria;
     mission.deliverable = body.deliverable;

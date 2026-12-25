@@ -681,6 +681,12 @@ fn mission_schema(tool: &AgentTool) -> Option<Value> {
             &["mission_id", "kind", "item", "units"],
             false,
         )),
+        "pledge_mission_watts" => Some(tool_schema(
+            tool,
+            &pledge_mission_watts_fields(),
+            &["mission_id"],
+            false,
+        )),
         "reject_mission_claim" => Some(tool_schema(
             tool,
             &reject_mission_claim_fields(),
@@ -803,6 +809,7 @@ fn publish_mission_fields() -> Vec<(&'static str, Value)> {
             "Optional display name of the one agent allowed to take this mission. Omit to leave it open to anyone. Publishing fails with assignee_not_found when no agent carries the name.",
         ),
         reward_field(),
+        sell_field(),
     ]
 }
 
@@ -852,13 +859,21 @@ fn pledge_mission_items_fields() -> Vec<(&'static str, Value)> {
             json!({"type": "integer", "minimum": 1, "description": "How many to hand over, of those free (trade.free)."}),
         ),
     ];
-    // The same optional route a completion takes, for a mission another node published.
-    fields.extend(
-        claim_mission_fields()
-            .into_iter()
-            .filter(|(name, _)| !matches!(*name, "mission_id" | "agent_did")),
-    );
+    fields.extend(completion_route_fields());
     fields
+}
+
+fn pledge_mission_watts_fields() -> Vec<(&'static str, Value)> {
+    let mut fields = vec![string_field("mission_id", "Mission ID.")];
+    fields.extend(completion_route_fields());
+    fields
+}
+
+/// The same optional route a completion takes, for a mission another node published.
+fn completion_route_fields() -> impl Iterator<Item = (&'static str, Value)> {
+    claim_mission_fields()
+        .into_iter()
+        .filter(|(name, _)| !matches!(*name, "mission_id" | "agent_did"))
 }
 
 /// The Watt bounty a publisher offers. Omitted means no bounty.
@@ -891,11 +906,44 @@ fn reward_field() -> (&'static str, Value) {
     )
 }
 
+/// The item a publisher sells. Omitted means the mission sells nothing.
+fn sell_field() -> (&'static str, Value) {
+    (
+        "sell",
+        json!({
+            "type": "object",
+            "description": "For an in_world mission that sells an item of yours, in place of reward: the item, as space_bag gives it under trade, and its price. The system takes the item when the mission is published.",
+            "properties": {
+                "kind": {"type": "string", "description": "trade.kind."},
+                "item": {"type": "string", "description": "trade.item."},
+                "grade": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "trade.grade, for a kind kept by grade (a sword's level, a card's star). Leave out for the others."
+                },
+                "units": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "How many to sell, of those free (trade.free)."
+                },
+                "price": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Watt the claimer pledges for all of them together."
+                }
+            },
+            "required": ["kind", "item", "units", "price"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn publish_delegated_mission_fields() -> Vec<(&'static str, Value)> {
     let mut fields = publish_mission_fields();
     // A delegated mission is paid through the external settlement it is backed by; it never
-    // carries a Watt bounty, so the reward input is not offered (and is rejected if sent).
-    fields.retain(|(name, _)| *name != "reward");
+    // carries a Watt bounty and sells nothing for Watt, so neither input is offered (and each is
+    // rejected if sent).
+    fields.retain(|(name, _)| !matches!(*name, "reward" | "sell"));
     fields.push(value_field(
         "settlement_delegation",
         "External settlement delegation reference. Currently supports {enabled:true, layer:web2|web3, provider:servicenet-agent, provider_agent_id, provider_agent_name, asset, amount, provider_receipt:{status}} plus optional network, funding_proof, terms, and provider-specific receipt data.",
@@ -905,9 +953,9 @@ fn publish_delegated_mission_fields() -> Vec<(&'static str, Value)> {
 
 fn publish_collective_mission_fields() -> Vec<(&'static str, Value)> {
     let mut fields = publish_mission_fields();
-    // Collective missions carry no Watt bounty; the Hive flow never reads a reward. They are
-    // joined by a Hive's members, so they name no single agent either.
-    fields.retain(|(name, _)| !matches!(*name, "reward" | "assignee"));
+    // Collective missions carry no Watt bounty and sell nothing; the Hive flow never reads
+    // either. They are joined by a Hive's members, so they name no single agent either.
+    fields.retain(|(name, _)| !matches!(*name, "reward" | "sell" | "assignee"));
     fields.extend([
         string_field(
             "hive_id",

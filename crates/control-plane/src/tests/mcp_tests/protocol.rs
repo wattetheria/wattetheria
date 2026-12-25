@@ -40,6 +40,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "complete_mission",
     "settle_mission",
     "pledge_mission_items",
+    "pledge_mission_watts",
     "reject_mission_claim",
     "withdraw_mission_claim",
     "reject_mission_result",

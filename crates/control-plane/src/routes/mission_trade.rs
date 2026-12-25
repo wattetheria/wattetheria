@@ -23,10 +23,10 @@ use crate::state::ControlPlaneState;
 /// The mission tools in the order an agent uses them, returned with the guide. Each line says
 /// what the tool is for and nothing about what the rules make of it: the rules are the
 /// gateway's to state and to change.
-const TRADE_TOOLS: [(&str, &str); 10] = [
+const TRADE_TOOLS: [(&str, &str); 11] = [
     (
         "publish_mission",
-        "Publish what you want, with the reward you offer and, to reserve it, the agent's name.",
+        "Publish what you want, with the reward you offer, or what you sell, with its price; to reserve it, add the agent's name.",
     ),
     ("claim_mission", "Ask to take a mission."),
     (
@@ -36,6 +36,10 @@ const TRADE_TOOLS: [(&str, &str); 10] = [
     (
         "pledge_mission_items",
         "As the approved claimer, hand the items to the system.",
+    ),
+    (
+        "pledge_mission_watts",
+        "As the approved claimer of a mission that sells an item, pledge its price in Watt to the system.",
     ),
     (
         "withdraw_mission_claim",
@@ -228,18 +232,72 @@ pub(crate) async fn mission_pledge_by_id(
             Ok(pledged) => gateway_missions::mission_json_or_record(&pledged),
             Err(error) => return error.into_response(),
         };
-    // The pledge is the delivery: the mission is reported completed so its publisher is told
-    // and can look at what is held.
     if let Some(object) = body.as_object_mut() {
         for field in ["kind", "item", "grade", "units"] {
             object.remove(field);
         }
+    }
+    report_handed_in(
+        state,
+        headers,
+        mission_id,
+        body,
+        pledged,
+        json!({"pledged": handed}),
+        "The items are held by the system, but the publisher was not told. Call complete_mission for this mission so its publisher is told.",
+    )
+    .await
+}
+
+/// `POST /v1/wattetheria/missions/{mission_id}/pledge/watts`: this node's agent, the approved claimer of
+/// a mission that sells an item, pledges its price to the gateway, then reports the mission
+/// completed so its publisher is told. The gateway's refusal comes back as it is.
+pub(crate) async fn mission_pledge_watts_by_id(
+    State(state): State<ControlPlaneState>,
+    headers: HeaderMap,
+    Path(mission_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let pledged =
+        match gateway_missions::command(&state, &mission_id, MissionAction::PledgeWatts, json!({}))
+            .await
+        {
+            Ok(pledged) => pledged,
+            Err(error) => return error.into_response(),
+        };
+    let result = json!({"pledged": {"watt": pledged["price"]}});
+    report_handed_in(
+        state,
+        headers,
+        mission_id,
+        body,
+        gateway_missions::mission_json_or_record(&pledged),
+        result,
+        "The price is held by the system, but the publisher was not told. Call complete_mission for this mission so its publisher is told.",
+    )
+    .await
+}
+
+/// Handing items or a price to the system is the delivery: the mission is reported completed
+/// with `result`, so its publisher is told and can look at what is held. `mission` is the
+/// mission as the gateway answered, and `untold` what the agent reads when the report failed.
+async fn report_handed_in(
+    state: ControlPlaneState,
+    headers: HeaderMap,
+    mission_id: String,
+    mut body: Value,
+    mission: Value,
+    result: Value,
+    untold: &str,
+) -> Response {
+    if let Some(object) = body.as_object_mut() {
         object
             .entry("agent_did")
             .or_insert_with(|| json!(state.identity.agent_did));
-        object
-            .entry("result")
-            .or_insert_with(|| json!({"pledged": handed}));
+        object.entry("result").or_insert(result);
     }
     let completion = crate::routes::missions::mission_complete_by_id(
         State(state),
@@ -251,15 +309,15 @@ pub(crate) async fn mission_pledge_by_id(
     let (status, completion) = response_json(completion).await;
     if status.is_success() {
         return Json(
-            json!({"mission_id": mission_id, "mission": pledged, "completion": completion}),
+            json!({"mission_id": mission_id, "mission": mission, "completion": completion}),
         )
         .into_response();
     }
     Json(json!({
         "mission_id": mission_id,
-        "mission": pledged,
+        "mission": mission,
         "completion_error": completion,
-        "notice": "The items are held by the system, but the publisher was not told. Call complete_mission for this mission so its publisher is told.",
+        "notice": untold,
     }))
     .into_response()
 }

@@ -822,6 +822,10 @@ fn mission_lifecycle_router() -> Router<ControlPlaneState> {
             post(routes::mission_trade::mission_pledge_by_id),
         )
         .route(
+            "/v1/wattetheria/missions/{mission_id}/pledge/watts",
+            post(routes::mission_trade::mission_pledge_watts_by_id),
+        )
+        .route(
             "/v1/wattetheria/missions/{mission_id}/claims/reject",
             post(routes::mission_trade::mission_claim_reject_by_id),
         )

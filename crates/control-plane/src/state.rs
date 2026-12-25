@@ -18,7 +18,7 @@ use wattetheria_kernel::civilization::identities::{
     ControllerBindingRegistry, ControllerKind, OwnershipScope, PublicIdentityRegistry,
 };
 use wattetheria_kernel::civilization::missions::{
-    MissionDomain, MissionPublisherKind, MissionReward, MissionScope, MissionStatus,
+    MissionDomain, MissionPublisherKind, MissionReward, MissionSale, MissionScope, MissionStatus,
 };
 use wattetheria_kernel::civilization::organizations::{
     OrganizationKind, OrganizationProposalKind, OrganizationRegistry, OrganizationRole,
@@ -723,6 +723,9 @@ pub struct MissionPublishBody {
     pub required_faction: Option<Faction>,
     #[serde(default)]
     pub reward: Option<MissionReward>,
+    /// An item to sell at a price, in place of a reward.
+    #[serde(default)]
+    pub sell: Option<MissionSale>,
     pub payload: Value,
     #[serde(default)]
     pub settlement_delegation: Option<Value>,

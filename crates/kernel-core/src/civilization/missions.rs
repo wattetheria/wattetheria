@@ -52,6 +52,18 @@ pub struct MissionReward {
     pub capacity: i64,
 }
 
+/// What a mission sells: `units` of an item out of its publisher's bag, for `price` Watt in all.
+/// Which kinds there are, and which of them are kept by grade, is the gateway's to say.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionSale {
+    pub kind: String,
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<i64>,
+    pub units: i64,
+    pub price: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CivilMission {
     pub mission_id: String,
@@ -68,6 +80,9 @@ pub struct CivilMission {
     pub required_faction: Option<Faction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reward: Option<MissionReward>,
+    /// The item the mission sells. Such a mission has no reward: its claimer pays the price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sell: Option<MissionSale>,
     pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lat: Option<f64>,
@@ -156,6 +171,7 @@ impl CivilMission {
             required_role,
             required_faction,
             reward,
+            sell: None,
             payload,
             lat,
             lng,

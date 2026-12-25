@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use wattetheria_kernel::civilization::missions::{
     CivilMission, CompletedMissions, CompletedTotals, MissionBoard, MissionPublisherKind,
-    MissionReward, MissionStatus,
+    MissionReward, MissionSale, MissionStatus,
 };
 use wattswarm_protocol::types::TaskContract;
 
@@ -280,6 +280,15 @@ fn publisher_kind_for(kind: &str) -> MissionPublisherKind {
     }
 }
 
+/// What the record sells: the item its system holds, at the record's price. `None` for a mission
+/// that sells nothing.
+fn sale(record: &Value) -> Option<MissionSale> {
+    let mut sell = record.get("held")?.clone();
+    sell.as_object_mut()?
+        .insert("price".to_owned(), json!(record.get("price")?.as_i64()?));
+    serde_json::from_value(sell).ok()
+}
+
 /// The gateway record seen as a `CivilMission`. `None` for a record the node cannot read
 /// (no status, or a domain it does not know).
 pub(crate) fn civil_mission(record: &Value) -> Option<CivilMission> {
@@ -323,6 +332,7 @@ pub(crate) fn civil_mission(record: &Value) -> Option<CivilMission> {
         required_role: parsed(&civil, "required_role"),
         required_faction: parsed(&civil, "required_faction"),
         reward,
+        sell: sale(record),
         payload: payload.get("body").cloned().unwrap_or(Value::Null),
         lat: place.get("lat").and_then(Value::as_f64),
         lng: place.get("lng").and_then(Value::as_f64),
@@ -486,6 +496,7 @@ pub(crate) fn publish_fields(
         "domain": mission.domain,
         "payload": Value::Object(payload),
         "reward": reward,
+        "sell": mission.sell,
         "assignee": mission.assignee_did,
         "assignee_label": mission.assignee_display_name,
         "organization_id": terms.organization_id,

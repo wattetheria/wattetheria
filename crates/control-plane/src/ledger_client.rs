@@ -90,6 +90,7 @@ pub enum MissionAction {
     RejectClaim,
     WithdrawClaim,
     Pledge,
+    PledgeWatts,
     Deliver,
     Reject,
     Settle,
@@ -104,6 +105,7 @@ impl MissionAction {
             Self::RejectClaim => "claims/reject",
             Self::WithdrawClaim => "claims/withdraw",
             Self::Pledge => "pledge",
+            Self::PledgeWatts => "pledge/watts",
             Self::Deliver => "deliver",
             Self::Reject => "reject",
             Self::Settle => "settle",
@@ -120,6 +122,7 @@ impl MissionAction {
             Self::RejectClaim => "reject_claim",
             Self::WithdrawClaim => "withdraw_claim",
             Self::Pledge => "pledge",
+            Self::PledgeWatts => "pledge_watts",
             Self::Deliver => "deliver",
             Self::Reject => "reject",
             Self::Settle => "settle",
@@ -129,7 +132,9 @@ impl MissionAction {
 
     const fn signer_field(self) -> &'static str {
         match self {
-            Self::RequestClaim | Self::WithdrawClaim | Self::Pledge => "claimer",
+            Self::RequestClaim | Self::WithdrawClaim | Self::Pledge | Self::PledgeWatts => {
+                "claimer"
+            }
             Self::Deliver => "signer",
             Self::ApproveClaim | Self::RejectClaim | Self::Reject | Self::Settle | Self::Cancel => {
                 "publisher"

@@ -1514,6 +1514,7 @@ async fn commit_publish_mission(
             required_role,
             required_faction,
             reward,
+            sell: None,
             payload: body
                 .decision
                 .payload

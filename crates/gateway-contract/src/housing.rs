@@ -174,6 +174,8 @@ pub enum HousingRejection {
     Empty,
     /// Pieces still stand on the lot the caller wants to give back.
     LotNotEmpty,
+    /// The system holds the caller's lot for a mission it pledged the lot to.
+    LotPledged,
     InsufficientBalance,
     /// The caller's architect rank is below what the piece takes.
     RankTooLow,
@@ -207,6 +209,7 @@ impl HousingRejection {
             Self::Unreachable => "unreachable",
             Self::Empty => "empty",
             Self::LotNotEmpty => "lot_not_empty",
+            Self::LotPledged => "lot_pledged",
             Self::InsufficientBalance => "insufficient_balance",
             Self::RankTooLow => "rank_too_low",
             Self::AlreadyOwned => "already_owned",
@@ -328,6 +331,7 @@ mod tests {
             HousingRejection::Unreachable,
             HousingRejection::Empty,
             HousingRejection::LotNotEmpty,
+            HousingRejection::LotPledged,
             HousingRejection::InsufficientBalance,
             HousingRejection::RankTooLow,
             HousingRejection::AlreadyOwned,
