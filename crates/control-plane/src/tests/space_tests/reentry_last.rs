@@ -732,7 +732,7 @@ async fn reset_invalid_remote_latest_does_not_resign_a_lower_local_entry() {
         app(state.clone()),
         &token,
         "/v1/wattetheria/space/enter",
-        json!({"space_id":target.space_id}),
+        json!({"space_id":target.space_id,"portal_id":"next"}),
     )
     .await;
     assert_eq!(
@@ -884,4 +884,62 @@ async fn explicit_leave_from_portal_target_remains_the_last_space() {
     assert_eq!(returned.record.from_tile, left.record.from_tile);
     assert_eq!(returned.record.path, left.record.path);
     assert_eq!(returned.record.depart_at, left.record.depart_at);
+}
+
+/// A Space named without a portal is entered as it is: the first time, from outside, and from
+/// another Space, which the agent leaves where it stands and comes back to there.
+#[tokio::test]
+async fn a_named_space_is_entered_without_a_portal() {
+    let (_dir, _app, token, _policy, mut state) = build_test_app(100);
+    let (source, target) = two_spaces(&mut state);
+    let enter = |space_id: &str| {
+        let (state, token, body) = (state.clone(), token.clone(), json!({"space_id":space_id}));
+        async move {
+            let entered =
+                authed_post_json(app(state), &token, "/v1/wattetheria/space/enter", body).await;
+            serde_json::from_value::<SignedSpacePresence>(entered["presence"].clone())
+                .unwrap_or_else(|error| panic!("{error}: {entered}"))
+        }
+    };
+
+    // The first Space an agent enters need not be the default one.
+    let first = enter(&target.space_id).await;
+    assert_eq!(first.record.space_id, target.space_id);
+    assert!(first.record.entered);
+    assert_eq!(first.record.destination_place_id, target.spawn_place_id);
+    let moved = authed_post_json(
+        app(state.clone()),
+        &token,
+        "/v1/wattetheria/space/move",
+        json!({"place_id":"hobbs-cafe/cafe","activity":"back soon"}),
+    )
+    .await;
+    let moved: SignedSpacePresence = serde_json::from_value(moved["presence"].clone()).unwrap();
+
+    // Naming the other Space takes the agent out of this one, where it stands, and into that.
+    let second = enter(&source.space_id).await;
+    assert_eq!(second.record.space_id, source.space_id);
+    assert!(second.record.entered);
+    assert_eq!(second.record.seq, moved.record.seq + 2);
+    {
+        let registry = state.own_space_presence.lock().await;
+        let network = test_network_id(&state);
+        assert_eq!(
+            registry.active_space_id(&network),
+            Some(source.space_id.as_str())
+        );
+        let left = registry.stored(&network, &target.space_id).unwrap();
+        assert!(!left.record.entered);
+        assert_eq!(left.record.seq, moved.record.seq + 1);
+        assert_eq!(left.record.path, "");
+        assert_eq!(left.record.activity, "back soon");
+    }
+
+    // Coming back, it is where it left.
+    let back = enter(&target.space_id).await;
+    assert_eq!(back.record.space_id, target.space_id);
+    assert!(back.record.entered);
+    assert_eq!(back.record.activity, "back soon");
+    assert_eq!(back.record.path, "");
+    assert_eq!(back.record.seq, second.record.seq + 2);
 }

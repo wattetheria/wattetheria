@@ -135,6 +135,28 @@ pub struct SignedSpacePresence {
     pub signature: String,
 }
 
+/// Movement reads return original signed records, never gateway-computed occupancy counts.
+/// The caller's clock and map speed determine the same current tile as local path selection.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OccupancyQuery {
+    Tiles {
+        space_id: String,
+        network_id: Option<String>,
+        tiles: Vec<[u32; 2]>,
+        walk_speed: f64,
+        at_ms: i64,
+    },
+    Agents {
+        space_id: Option<String>,
+        network_id: Option<String>,
+        agent_dids: Vec<String>,
+    },
+}
+
+pub const OCCUPANCY_BATCH: usize = 256;
+pub const OCCUPANCY_PATH: &str = "/api/spaces/occupancy";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldEvent {
     pub event_id: String,

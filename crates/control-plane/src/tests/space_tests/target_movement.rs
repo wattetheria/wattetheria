@@ -2,9 +2,11 @@ use super::namespace_portals::{configured_catalog, rehash_package};
 use super::*;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use std::collections::BTreeMap;
 use wattetheria_gateway_contract::SpacePresenceRecord;
+use wattetheria_gateway_contract::space::{OCCUPANCY_PATH, OccupancyQuery};
 use wattetheria_kernel::space::SpacePackage;
+
+mod occupancy;
 
 fn corridor_package(target_x: u32) -> SpacePackage {
     let tiles = json!([[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
@@ -194,15 +196,44 @@ async fn presence_gateway(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = Router::new().route(
-        "/api/spaces/presence",
-        get(move |Query(query): Query<BTreeMap<String, String>>| {
-            let records = records.clone();
+        OCCUPANCY_PATH,
+        post(move |Json(query): Json<OccupancyQuery>| {
+            let mut records = records.clone();
             async move {
-                if fail_unscoped && !query.contains_key("network_id") {
-                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response()
-                } else {
-                    Json(json!({ "presences": records })).into_response()
+                match query {
+                    OccupancyQuery::Tiles {
+                        network_id,
+                        space_id,
+                        tiles,
+                        walk_speed,
+                        at_ms,
+                    } => {
+                        if fail_unscoped && network_id.is_none() {
+                            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
+                                .into_response();
+                        }
+                        records.retain(|signed| {
+                            let record = &signed.record;
+                            record.space_id == space_id
+                                && network_id.as_ref().is_none_or(|n| *n == record.network_id)
+                                && (tiles.contains(&record.tile_at(walk_speed, at_ms))
+                                    || tiles.contains(&record.tile_at(walk_speed, i64::MAX)))
+                        });
+                    }
+                    OccupancyQuery::Agents {
+                        network_id,
+                        space_id,
+                        agent_dids,
+                    } => {
+                        records.retain(|signed| {
+                            let record = &signed.record;
+                            agent_dids.contains(&record.agent_did)
+                                && network_id.as_ref().is_none_or(|n| *n == record.network_id)
+                                && space_id.as_ref().is_none_or(|s| *s == record.space_id)
+                        });
+                    }
                 }
+                Json(json!({ "presences": records })).into_response()
             }
         }),
     );

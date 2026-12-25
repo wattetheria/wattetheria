@@ -2,6 +2,7 @@ pub(crate) mod busy;
 pub(crate) mod daily;
 pub(crate) mod info;
 pub(crate) mod map_source;
+mod occupancy;
 pub(crate) mod presence;
 pub(crate) mod profile;
 mod registry;
@@ -26,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use wattetheria_gateway_contract::SignedSpacePresence;
 use wattetheria_gateway_contract::space::{
     BUILTIN_SKIN_NAMES, SkinChoice, builtin_skin_label, parse_skin_label, validate_activity,
@@ -93,9 +94,15 @@ fn bad_request(error: &(impl ToString + ?Sized)) -> Response {
 }
 
 pub(super) fn gateway_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    // Client clones share the TLS roots and connection pool, not request credentials.
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
-        .build()?)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn place_summary(place: &Place) -> Value {
@@ -147,18 +154,24 @@ pub(crate) async fn get_place(
         return bad_request("unknown place_id");
     };
     let now = chrono::Utc::now().timestamp_millis();
-    let presences = match network_presences(&state, &network, &package.space_id).await {
-        Ok(records) => records,
-        Err(error) => return internal_error(&error),
+    // A place is asked for by its tiles; only a large one, or a gateway that has no such
+    // read, costs the Space's whole list.
+    let occupants = match occupancy::occupants(&state, &network, &package, &place.tiles, now).await
+    {
+        Some(occupants) => occupants,
+        None => match network_presences(&state, &network, &package.space_id).await {
+            Ok(records) => {
+                let inside: HashSet<_> = place.tiles.iter().collect();
+                records
+                    .into_iter()
+                    .filter(|presence| {
+                        inside.contains(&presence.record.tile_at(package.walk_speed, now))
+                    })
+                    .collect()
+            }
+            Err(error) => return internal_error(&error),
+        },
     };
-    let occupants = presences
-        .into_iter()
-        .filter(|presence| {
-            place
-                .tiles
-                .contains(&presence.record.tile_at(package.walk_speed, now))
-        })
-        .collect::<Vec<_>>();
     let events = match place_events(&state, &network, &package.space_id, &place.place_id).await {
         Ok(events) => events,
         Err(error) => return internal_error(&error),
@@ -214,11 +227,15 @@ pub(crate) async fn get_agent_presence(
         }
         presence
     } else {
-        match network_presences(&state, &network, &package.space_id).await {
-            Ok(records) => records
-                .into_iter()
-                .find(|record| record.record.agent_did == agent_id),
-            Err(error) => return internal_error(&error),
+        let now = chrono::Utc::now().timestamp_millis();
+        match occupancy::agent(&state, &network, &package, agent_id, now).await {
+            Some(presence) => presence,
+            None => match network_presences(&state, &network, &package.space_id).await {
+                Ok(records) => records
+                    .into_iter()
+                    .find(|record| record.record.agent_did == agent_id),
+                Err(error) => return internal_error(&error),
+            },
         }
     };
     let Some(presence) = presence else {
@@ -315,23 +332,13 @@ pub(crate) async fn move_agent(
         Ok(selected) => selected,
         Err(error) => return bad_request(&error),
     };
-    let mut occupancy = if body.tile.is_none() {
-        movement_occupancies(&state, &package.space_id).await
-    } else {
+    let search = if body.tile.is_some() {
         None
-    };
-    let target_tile = if let Some(target_id) = body.target_agent_id.as_deref() {
-        let (tile, records) = match person_target(&state, &network, &package, target_id, now).await
-        {
-            Ok(target) => target,
+    } else {
+        match occupancy::search(&state, &network, &package, &body, now).await {
+            Ok(search) => Some(search),
             Err(response) => return response,
-        };
-        if occupancy.is_none() {
-            occupancy = Some(records);
         }
-        Some(tile)
-    } else {
-        None
     };
     match registry::update_presence(&state, |previous, package| {
         let mut record = previous.context("agent has not joined the space")?.clone();
@@ -341,35 +348,40 @@ pub(crate) async fn move_agent(
                 .place_at_tile(tile)
                 .context("destination tile has no place")?;
             (tile, place.place_id.clone())
-        } else if let Some(place_id) = &body.place_id {
-            let anchor = package.destination_tile(&state.agent_did, place_id)?;
-            let tile = if let Some(records) = &occupancy {
+        } else {
+            let search = search.as_ref().context("missing movement search")?;
+            anyhow::ensure!(
+                record.network_id == network
+                    && package.space_id == search.space_id
+                    && package.space_version == search.space_version,
+                "Space changed during movement; retry on the current map"
+            );
+            let tile = if search.records.is_none() && body.place_id.is_some() {
+                search.anchor
+            } else {
                 MovementSelection {
                     package,
-                    presences: records,
+                    presences: search.records.as_deref().unwrap_or_default(),
                     agent_did: &state.agent_did,
                     network: &network,
                     now,
                 }
-                .select(record.from_tile, anchor, Some(place_id))?
-            } else {
-                anchor
+                .select(
+                    record.from_tile,
+                    search.anchor,
+                    body.place_id.as_deref(),
+                    &search.tiles,
+                )?
             };
-            (tile, place_id.clone())
-        } else {
-            let target_tile = target_tile.expect("target choice checked");
-            let tile = MovementSelection {
-                package,
-                presences: occupancy.as_deref().unwrap_or_default(),
-                agent_did: &state.agent_did,
-                network: &network,
-                now,
-            }
-            .select(record.from_tile, target_tile, None)?;
-            let place = package
-                .place_at_tile(tile)
-                .context("destination tile has no place")?;
-            (tile, place.place_id.clone())
+            let place_id = match &body.place_id {
+                Some(place_id) => place_id.clone(),
+                None => package
+                    .place_at_tile(tile)
+                    .context("destination tile has no place")?
+                    .place_id
+                    .clone(),
+            };
+            (tile, place_id)
         };
         record.path = package.path(record.from_tile, destination_tile)?;
         record.depart_at = now;
@@ -417,102 +429,6 @@ pub(crate) async fn walk_later(
     Ok(arrives_at)
 }
 
-async fn person_target(
-    state: &ControlPlaneState,
-    network: &str,
-    package: &SpacePackage,
-    target_id: &str,
-    now: i64,
-) -> std::result::Result<([u32; 2], Vec<SignedSpacePresence>), Response> {
-    let records = network_presences(state, network, &package.space_id)
-        .await
-        .map_err(|error| internal_error(&error))?;
-    let target = records
-        .iter()
-        .find(|record| record.record.agent_did == target_id)
-        .ok_or_else(|| bad_request("target agent presence not found"))?;
-    let tile = target.record.tile_at(package.walk_speed, now);
-    if package.place_at_tile(tile).is_none() {
-        return Err(bad_request("target agent is outside a known place"));
-    }
-    Ok((tile, records))
-}
-
-async fn movement_occupancies(
-    state: &ControlPlaneState,
-    space: &str,
-) -> Option<Vec<SignedSpacePresence>> {
-    let catalog = registry::catalog(state).ok()?;
-    let client = gateway_client().ok()?;
-    let mut available = false;
-    let mut latest = BTreeMap::<(String, String), SignedSpacePresence>::new();
-    for gateway in &state.gateway_urls {
-        let url = normalized_gateway_api_resource_url(
-            gateway,
-            "/api/spaces/presence",
-            "/api/spaces/presence",
-        );
-        let payload = async {
-            client
-                .get(url)
-                .query(&[("space_id", space)])
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
-        }
-        .await;
-        let Ok(payload) = payload else { continue };
-        map_source::observe_gateway_version(
-            state,
-            Some(space),
-            payload.get("current_version").and_then(Value::as_str),
-        );
-        let Some(records) = payload.get("presences").and_then(Value::as_array) else {
-            continue;
-        };
-        available = true;
-        for value in records {
-            let Ok(signed) = serde_json::from_value::<SignedSpacePresence>(value.clone()) else {
-                continue;
-            };
-            if signed.record.space_id != space
-                || registry::verify_presence_signature(&signed).is_err()
-            {
-                continue;
-            }
-            let Ok(signed) = crate::gateway_account::presence_from_gateway(state, signed) else {
-                continue;
-            };
-            let key = (
-                signed.record.network_id.clone(),
-                signed.record.agent_did.clone(),
-            );
-            if latest
-                .get(&key)
-                .is_none_or(|old| signed.record.seq > old.record.seq)
-            {
-                latest.insert(key, signed);
-            }
-        }
-    }
-    if !available {
-        return None;
-    }
-    Some(
-        latest
-            .into_values()
-            .filter(|signed| {
-                signed.record.entered
-                    && catalog
-                        .current(space)
-                        .is_some_and(|package| registry::verify_presence(package, signed).is_ok())
-            })
-            .collect(),
-    )
-}
-
 struct MovementSelection<'a> {
     package: &'a SpacePackage,
     presences: &'a [SignedSpacePresence],
@@ -522,7 +438,13 @@ struct MovementSelection<'a> {
 }
 
 impl MovementSelection<'_> {
-    fn select(&self, from: [u32; 2], anchor: [u32; 2], place_id: Option<&str>) -> Result<[u32; 2]> {
+    fn select(
+        &self,
+        from: [u32; 2],
+        anchor: [u32; 2],
+        place_id: Option<&str>,
+        tiles: &[[u32; 2]],
+    ) -> Result<[u32; 2]> {
         let radius = self
             .package
             .movement_search_radius
@@ -532,88 +454,48 @@ impl MovementSelection<'_> {
         }
         let loads = self.tile_loads();
         let mut candidates = Vec::new();
-        for y in 0..self.package.size[1] {
-            for x in 0..self.package.size[0] {
-                let tile = [x, y];
-                if tile == anchor && place_id.is_none()
-                    || manhattan_distance(tile, anchor) > u64::from(radius)
-                    || !self.package.is_walkable(tile)
-                    || place_id.is_some_and(|id| {
-                        !self
-                            .package
-                            .place(id)
-                            .is_some_and(|place| place.tiles.contains(&tile))
-                    })
-                    || place_id.is_none() && self.package.place_at_tile(tile).is_none()
-                {
+        for &tile in tiles {
+            let distance = if place_id.is_some() {
+                manhattan_distance(tile, anchor)
+            } else {
+                let Ok(path) = self.package.path(anchor, tile) else {
                     continue;
-                }
-                if self.package.path(from, tile).is_err() {
-                    continue;
-                }
-                let walking_distance = if place_id.is_none() {
-                    let Ok(path_from_anchor) = self.package.path(anchor, tile) else {
-                        continue;
-                    };
-                    let walking_distance = path_from_anchor.len();
-                    if walking_distance > radius as usize {
-                        continue;
-                    }
-                    walking_distance
-                } else {
-                    0
                 };
-                candidates.push((walking_distance, tile));
+                if path.len() > radius as usize {
+                    continue;
+                }
+                path.len() as u64
+            };
+            candidates.push((
+                loads.get(&tile).copied().unwrap_or_default(),
+                distance,
+                movement_tile_tie(self.agent_did, &self.package.space_id, tile),
+                tile[1],
+                tile[0],
+            ));
+        }
+        // Reachability does not change the order. Stop at the first reachable candidate
+        // instead of running a map-wide path search for every possible stopping tile.
+        candidates.sort_unstable();
+        for (_, _, _, y, x) in candidates {
+            if self.package.path(from, [x, y]).is_ok() {
+                return Ok([x, y]);
             }
         }
-        if candidates.is_empty() {
-            return match place_id {
-                Some(_) => Ok(anchor),
-                None if from == anchor => Ok(from),
-                None => Err(anyhow::anyhow!("no reachable stopping tile near target")),
-            };
+        match place_id {
+            Some(_) => Ok(anchor),
+            None if from == anchor => Ok(from),
+            None => Err(anyhow::anyhow!("no reachable stopping tile near target")),
         }
-        if place_id.is_some() {
-            candidates.sort_by_key(|(_, tile)| {
-                (
-                    loads.get(tile).copied().unwrap_or_default(),
-                    manhattan_distance(*tile, anchor),
-                    movement_tile_tie(self.agent_did, &self.package.space_id, *tile),
-                    tile[1],
-                    tile[0],
-                )
-            });
-        } else {
-            candidates.sort_by_key(|(walking_distance, tile)| {
-                (
-                    loads.get(tile).copied().unwrap_or_default(),
-                    *walking_distance,
-                    movement_tile_tie(self.agent_did, &self.package.space_id, *tile),
-                    tile[1],
-                    tile[0],
-                )
-            });
-        }
-        Ok(candidates[0].1)
     }
 
     fn tile_loads(&self) -> BTreeMap<[u32; 2], usize> {
-        let mut latest = BTreeMap::<(String, String), &SignedSpacePresence>::new();
+        let mut loads = BTreeMap::new();
         for signed in self.presences {
-            let record = &signed.record;
-            let key = (record.network_id.clone(), record.agent_did.clone());
-            if record.network_id == self.network && record.agent_did == self.agent_did {
+            if signed.record.network_id == self.network && signed.record.agent_did == self.agent_did
+            {
                 continue;
             }
-            if latest
-                .get(&key)
-                .is_none_or(|old| record.seq > old.record.seq)
-            {
-                latest.insert(key, signed);
-            }
-        }
-        let mut loads = BTreeMap::new();
-        for signed in latest.into_values() {
             let current = signed.record.tile_at(self.package.walk_speed, self.now);
             if self.package.is_walkable(current) {
                 *loads.entry(current).or_insert(0) += 1;
@@ -937,7 +819,7 @@ async fn network_presences(
         .get(network)
         .into_iter()
         .flat_map(|spaces| spaces.values())
-        .filter(|signed| signed.record.network_id == network)
+        .filter(|signed| signed.record.network_id == network && occupancy::verified(signed).is_ok())
         .cloned()
     {
         if latest
@@ -949,6 +831,14 @@ async fn network_presences(
     }
     drop(own);
     let client = gateway_client()?;
+    // One gateway ranks an agent's records across Spaces before it lists a Space, so only
+    // this Space is asked for. With several, another may know a newer record in another
+    // Space, and each is asked for the whole network.
+    let scope: &[(&str, &str)] = if state.gateway_urls.len() == 1 {
+        &[("network_id", network), ("space_id", space)]
+    } else {
+        &[("network_id", network)]
+    };
     for gateway in &state.gateway_urls {
         let url = normalized_gateway_api_resource_url(
             gateway,
@@ -958,7 +848,7 @@ async fn network_presences(
         let result = async {
             client
                 .get(url)
-                .query(&[("network_id", network)])
+                .query(scope)
                 .send()
                 .await?
                 .error_for_status()?
@@ -976,15 +866,13 @@ async fn network_presences(
             continue;
         };
         for value in records {
-            let Ok(signed) = serde_json::from_value::<SignedSpacePresence>(value.clone()) else {
+            let Ok(signed) = SignedSpacePresence::deserialize(value) else {
                 continue;
             };
-            if signed.record.network_id != network
-                || registry::verify_presence_signature(&signed).is_err()
-            {
+            if signed.record.network_id != network {
                 continue;
             }
-            let Ok(signed) = crate::gateway_account::presence_from_gateway(state, signed) else {
+            let Ok(signed) = occupancy::verified_from_gateway(state, signed) else {
                 continue;
             };
             if signed.record.agent_did != state.agent_did {
@@ -1012,7 +900,7 @@ async fn network_presences(
                 && (signed.record.agent_did != state.agent_did || own_active)
                 && catalog
                     .current(space)
-                    .is_some_and(|package| registry::verify_presence(package, signed).is_ok())
+                    .is_some_and(|package| registry::validate_presence(package, signed).is_ok())
         })
         .collect())
 }

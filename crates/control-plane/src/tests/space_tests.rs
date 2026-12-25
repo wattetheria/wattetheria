@@ -690,13 +690,16 @@ async fn space_gateway_presence_query_and_target_movement_use_verified_current_t
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let response = json!({"space_id":"the-ville","presences":[signed]});
-    let router = Router::new().route(
-        "/api/spaces/presence",
-        get(move || {
-            let response = response.clone();
-            async move { Json(response) }
-        }),
-    );
+    let read = move || {
+        let response = response.clone();
+        async move { Json(response) }
+    };
+    let router = Router::new()
+        .route("/api/spaces/presence", get(read.clone()))
+        .route(
+            wattetheria_gateway_contract::space::OCCUPANCY_PATH,
+            post(read),
+        );
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });

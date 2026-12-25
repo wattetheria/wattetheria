@@ -353,8 +353,10 @@ async fn portal_requires_actual_arrival_and_same_space_entry_is_idempotent() {
     ))));
     let initial = initialize_space_presence(&state).await.unwrap();
     let mut events = state.stream_tx.subscribe();
+    // A portal is gone through only from where it stands. (Naming the Space without a portal
+    // enters it as it is: see `a_named_space_is_entered_without_a_portal`.)
     for body in [
-        json!({"space_id":target.space_id}),
+        json!({"space_id":target.space_id,"portal_id":"unknown"}),
         json!({"space_id":target.space_id,"portal_id":"park"}),
     ] {
         let result = authed_post_json(

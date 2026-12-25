@@ -242,6 +242,13 @@ pub(super) async fn selected_package(
 
 pub(super) fn verify_presence(package: &SpacePackage, signed: &SignedSpacePresence) -> Result<()> {
     verify_presence_signature(signed)?;
+    validate_presence(package, signed)
+}
+
+pub(super) fn validate_presence(
+    package: &SpacePackage,
+    signed: &SignedSpacePresence,
+) -> Result<()> {
     validate_activity(&signed.record.activity).map_err(anyhow::Error::msg)?;
     package.validate_record_geometry(&signed.record)
 }
@@ -462,8 +469,12 @@ pub(super) async fn enter_configured_space(
     let resume = active
         .or(last_available.map(|package| package.space_id.as_str()))
         .unwrap_or(&catalog.default_space_id);
+    // A Space named without a portal is entered as it is; a portal leads on only from the
+    // Space the agent is in.
     ensure!(
-        active.is_some() || requested.is_none_or(|requested| requested == resume),
+        active.is_some()
+            || portal_id.is_none()
+            || requested.is_none_or(|requested| requested == resume),
         if reset_to_default {
             "last Space is unavailable; enter the default Space first"
         } else if last.is_some() {
@@ -488,35 +499,41 @@ pub(super) async fn enter_configured_space(
         && let Some(source_package) = active.and_then(|space| catalog.current(space))
         && let Some(source) = registry.visible_get(&network, source_package)
     {
-        let portal = source_package
-            .portals
-            .iter()
-            .find(|portal| Some(portal.portal_id.as_str()) == portal_id)
-            .context("cross-Space entry requires a source portal")?;
-        ensure!(
-            portal.target_space_id == target.space_id,
-            "portal target Space mismatch"
-        );
-        let source_place = source_package
-            .place(&portal.source_place_id)
-            .context("unknown portal source")?;
-        let tile = source.record.tile_at(source_package.walk_speed, now);
-        let elapsed =
-            chrono::Duration::milliseconds(now.saturating_sub(source.record.depart_at).max(0))
-                .as_seconds_f64();
-        let travelled = elapsed * source_package.walk_speed;
-        ensure!(
-            source_place.tiles.contains(&tile)
-                && travelled >= f64::from(u32::try_from(source.record.path.len())?),
-            "agent must have arrived at the source portal"
-        );
-        let mut leaving = source.record.clone();
+        let (mut leaving, landing) = if let Some(portal_id) = portal_id {
+            let portal = source_package
+                .portals
+                .iter()
+                .find(|portal| portal.portal_id == portal_id)
+                .context("cross-Space entry requires a source portal")?;
+            ensure!(
+                portal.target_space_id == target.space_id,
+                "portal target Space mismatch"
+            );
+            let source_place = source_package
+                .place(&portal.source_place_id)
+                .context("unknown portal source")?;
+            let tile = source.record.tile_at(source_package.walk_speed, now);
+            let elapsed =
+                chrono::Duration::milliseconds(now.saturating_sub(source.record.depart_at).max(0))
+                    .as_seconds_f64();
+            let travelled = elapsed * source_package.walk_speed;
+            ensure!(
+                source_place.tiles.contains(&tile)
+                    && travelled >= f64::from(u32::try_from(source.record.path.len())?),
+                "agent must have arrived at the source portal"
+            );
+            (source.record.clone(), Some(portal.target_place_id.as_str()))
+        } else {
+            // Another Space named without a portal: the agent leaves this one where it stands,
+            // as `leave_space` does, and comes in where it last was in the other.
+            (stopped_record(source_package, &source.record, now)?, None)
+        };
         leaving.entered = false;
         leaving.seq = seq;
         leaving.updated_at = now;
         records.push(leaving);
         seq = seq.checked_add(1).context("presence sequence exhausted")?;
-        Some(portal.target_place_id.as_str())
+        landing
     } else {
         None
     };
@@ -566,7 +583,25 @@ pub(super) async fn leave_configured_space(
         .context("agent has not entered the current network Space")?;
     let recovery = recover_gateway_sequence(state, &network).await?;
     let now = chrono::Utc::now().timestamp_millis();
-    let mut record = previous.record.clone();
+    let mut record = stopped_record(package, &previous.record, now)?;
+    record.entered = false;
+    record.seq = next_sequence(&registry, &network, &recovery.records)?;
+    record.updated_at = now;
+    let signed = persist_presence(state, &mut registry, &network, record)?;
+    registry.active_space = None;
+    drop(registry);
+    emit_presence(state, &signed)?;
+    Ok(Some(signed))
+}
+
+/// `previous` with its walk ended on the tile the agent has reached by `now`: what is saved of
+/// an agent that leaves a Space, for when it comes back.
+fn stopped_record(
+    package: &SpacePackage,
+    previous: &SpacePresenceRecord,
+    now: i64,
+) -> Result<SpacePresenceRecord> {
+    let mut record = previous.clone();
     let tile = record.tile_at(package.walk_speed, now);
     record.from_tile = tile;
     record.path.clear();
@@ -584,14 +619,7 @@ pub(super) async fn leave_configured_space(
     }) {
         record.object_place_id = None;
     }
-    record.entered = false;
-    record.seq = next_sequence(&registry, &network, &recovery.records)?;
-    record.updated_at = now;
-    let signed = persist_presence(state, &mut registry, &network, record)?;
-    registry.active_space = None;
-    drop(registry);
-    emit_presence(state, &signed)?;
-    Ok(Some(signed))
+    Ok(record)
 }
 
 fn spawn_record(

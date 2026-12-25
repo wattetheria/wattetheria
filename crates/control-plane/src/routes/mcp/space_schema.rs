@@ -5,8 +5,15 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
     let (fields, required) = match tool.name {
         "enter_space" => (
             vec![
-                string_field("space_id", "Configured destination Space ID."),
-                string_field("portal_id", "Source portal ID for a cross-Space switch."),
+                string_field(
+                    "space_id",
+                    "ID of the Space to enter, one of space_info's spaces. Without it: the Space \
+                     you were last in, or the default Space.",
+                ),
+                string_field(
+                    "portal_id",
+                    "ID of a portal of the Space you are in, to go through it to space_id.",
+                ),
             ],
             vec![],
         ),
