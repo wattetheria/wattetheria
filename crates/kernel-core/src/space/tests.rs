@@ -136,8 +136,8 @@ fn structural_presence_validation_preserves_legacy_activity_and_geometry_checks(
 #[test]
 fn generated_package_loads_with_original_tiles_and_version() {
     let package = test_package();
-    assert_eq!(package.size, [296, 136]);
-    assert_eq!(package.places.len(), 344);
+    assert_eq!(package.size, [399, 228]);
+    assert_eq!(package.places.len(), 361);
     assert_eq!(package.service_bindings, []);
     assert_eq!(package.spawn_place_id, "johnson-park");
     assert_eq!(package.tile_size, 32);
@@ -145,7 +145,7 @@ fn generated_package_loads_with_original_tiles_and_version() {
     assert_eq!(package.movement_search_radius, Some(2));
     assert_eq!(
         package.space_version,
-        "sha256:4b98a09a6446797690458c8e63fb2924286522b40b80d3f91dc24ea7a6274a53"
+        "sha256:20c3044d6342833ee15ea5e4cdc1a63f2f7ab5f5e25c8a6480381cf31d4bfaba"
     );
     assert_eq!(
         package
@@ -154,12 +154,12 @@ fn generated_package_loads_with_original_tiles_and_version() {
             .flatten()
             .filter(|cell| **cell == 1)
             .count(),
-        19_975
+        52_400
     );
     for (kind, expected) in [
         (PlaceKind::World, 1),
         (PlaceKind::Sector, 28),
-        (PlaceKind::Arena, 92),
+        (PlaceKind::Arena, 109),
         (PlaceKind::GameObject, 223),
     ] {
         assert_eq!(
@@ -180,7 +180,7 @@ fn generated_package_loads_with_original_tiles_and_version() {
 #[test]
 fn grid_keeps_twenty_components_and_park_candidates() {
     let package = test_package();
-    let mut seen = vec![false; 40_256];
+    let mut seen = vec![false; 90_972];
     let mut sizes = Vec::new();
     for y in 0..package.size[1] {
         for x in 0..package.size[0] {
@@ -209,11 +209,11 @@ fn grid_keeps_twenty_components_and_park_candidates() {
     assert_eq!(
         sizes,
         [
-            4935, 13521, 1, 1, 3, 6, 6, 4, 76, 70, 64, 13, 1, 12, 6, 2, 1245, 3, 3, 3
+            4918, 45980, 1, 1, 3, 6, 6, 4, 76, 70, 64, 13, 1, 12, 6, 2, 1228, 3, 3, 3
         ]
     );
     let reachable = package.spawn_reachable().unwrap();
-    assert_eq!(reachable.iter().filter(|cell| **cell).count(), 13521);
+    assert_eq!(reachable.iter().filter(|cell| **cell).count(), 45980);
     let did = agent_did();
     let spawn = package.destination_tile(&did, "johnson-park").unwrap();
     for place in &package.places {
@@ -272,8 +272,8 @@ fn routing_follows_shortest_cardinal_path_and_rejects_invalid_endpoints() {
     assert_eq!(package.path([1, 1], [2, 0]).unwrap(), "UR");
     assert_eq!(package.path([79, 12], [81, 12]).unwrap(), "URRD");
     assert_eq!(package.path([1, 1], [1, 1]).unwrap(), "");
-    assert!(package.path([296, 1], [1, 1]).is_err());
-    assert!(package.path([1, 1], [1, 136]).is_err());
+    assert!(package.path([399, 1], [1, 1]).is_err());
+    assert!(package.path([1, 1], [1, 228]).is_err());
     assert!(package.path([80, 12], [1, 1]).is_err());
     assert!(package.path([1, 1], [80, 12]).is_err());
 }
@@ -303,7 +303,7 @@ fn package_validation_rejects_content_version_and_grid_hierarchy_errors() {
     changed.walkable_grid.pop();
     assert!(changed.validate().unwrap_err().to_string().contains("grid"));
     let mut changed = package.clone();
-    changed.places[0].tiles.push([296, 0]);
+    changed.places[0].tiles.push([399, 0]);
     assert!(
         changed
             .validate()
@@ -490,7 +490,7 @@ fn places_at_tile_returns_world_to_deepest_object() {
         "hobbs-cafe/cafe/piano"
     );
     assert_eq!(package.places_at_tile([80, 12]), [] as [&Place; 0]);
-    assert!(package.place_at_tile([140, 136]).is_none());
+    assert!(package.place_at_tile([140, 228]).is_none());
 }
 
 #[test]
