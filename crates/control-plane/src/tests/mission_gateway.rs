@@ -336,24 +336,33 @@ fn usdc_of(payload: &Value, held_by_system: bool) -> Option<Value> {
     Some(if held_by_system {
         funds(usdc)
     } else {
-        usdc_terms(amount, !payload["sell"].is_null(), &usdc["wallet"])
+        let mut terms = usdc_terms(amount, !payload["sell"].is_null(), &usdc["wallet"]);
+        if let Some(network) = usdc["network"].as_str() {
+            terms["network"] = json!(network);
+        }
+        terms
     })
 }
 
-/// The one transfer that pays the reward of a `real_world` mission in.
-fn deposit_request(record: &Value, payer: &str) -> Value {
+/// The token a mission is paid in, as a payment request names it.
+fn token_of(record: &Value) -> Value {
     let network = record["usdc"]["network"].as_str().unwrap();
     let (chain_id, asset) = match network {
         "polygon" => (137, "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"),
         "base" => (8453, "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
         other => panic!("no USDC of {other} in this test"),
     };
+    json!({"network": network, "chain_id": chain_id, "symbol": "USDC", "asset": asset,
+           "eip712_name": "USD Coin", "eip712_version": "2"})
+}
+
+/// The one transfer that pays the reward of a `real_world` mission in.
+fn deposit_request(record: &Value, payer: &str) -> Value {
     let (rest, fee) = usdc_split(record["usdc"]["amount"].as_str().unwrap());
     json!({
         "mission_id": record["mission_id"],
         "payer": payer,
-        "token": {"network": network, "chain_id": chain_id, "symbol": "USDC", "asset": asset,
-                  "eip712_name": "USD Coin", "eip712_version": "2"},
+        "token": token_of(record),
         "transfers": [{"part": "deposit", "to": CUSTODY_WALLET,
                        "value": (rest + fee).to_string(), "amount": "",
                        "nonce": format!("0x{}", hex::encode([3_u8; 32]))}],
@@ -396,18 +405,12 @@ async fn usdc_payment_request(
     let (seller, fee) = usdc_split(record["usdc"]["amount"].as_str().unwrap());
     let seller = seller + gateway.usdc_asked_too_much;
     let nonce = |part: u8| format!("0x{}", hex::encode([part; 32]));
+    let mut token = token_of(&record);
+    token["fee_to"] = json!(FEE_WALLET);
     Json(json!({
         "mission_id": mission_id,
         "payer": query["payer"],
-        "token": {
-            "network": "base",
-            "chain_id": 8453,
-            "symbol": "USDC",
-            "asset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-            "eip712_name": "USD Coin",
-            "eip712_version": "2",
-            "fee_to": FEE_WALLET,
-        },
+        "token": token,
         "transfers": [
             {"part": "seller", "to": record["usdc"]["pay_to"], "value": seller.to_string(),
              "amount": "", "nonce": nonce(1)},

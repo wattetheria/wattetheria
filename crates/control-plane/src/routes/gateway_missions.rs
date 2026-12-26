@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use wattetheria_kernel::civilization::missions::{
     CivilMission, CompletedMissions, CompletedTotals, MissionBoard, MissionPublisherKind,
-    MissionReward, MissionSale, MissionScope, MissionStatus,
+    MissionReward, MissionSale, MissionStatus,
 };
 use wattswarm_protocol::types::TaskContract;
 
@@ -556,8 +556,8 @@ pub(crate) async fn publish(
         // A sale is paid to the publisher's wallet; a purchase is paid from it.
         let wallet = mission_usdc::own_wallet(state, mission.sell.is_none())?;
         let mut network = usdc::named_network(terms.usdc_network).map_err(refused)?;
-        if network.is_none() && mission.scope == MissionScope::RealWorld && mission.sell.is_none() {
-            // A wallet that holds too little may have paid for this very mission before, so the
+        if network.is_none() && mission.sell.is_none() {
+            // A wallet that holds too little may have published this very mission before, so the
             // gateway is asked all the same.
             match usdc::funded_network(&wallet, amount).await {
                 Ok(funded) => network = Some(funded),
@@ -587,7 +587,7 @@ pub(crate) async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wattetheria_kernel::civilization::missions::MissionDomain;
+    use wattetheria_kernel::civilization::missions::{MissionDomain, MissionScope};
 
     fn draft() -> CivilMission {
         let mut mission = CivilMission::draft(

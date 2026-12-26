@@ -948,7 +948,7 @@ fn usdc_field() -> (&'static str, Value) {
         json!({
             "type": "string",
             "pattern": r"^[0-9]+(\.[0-9]{1,6})?$",
-            "description": "USDC in place of Watt: the whole amount as a decimal number, such as 12.5; the system's fee is taken out of it. In an in_world mission, on Base: with sell, it is the price, paid to your default chain wallet; without sell, the reward, which you pay from that wallet with pay_item_usdc once the item is pledged. In a real_world mission it is the reward, which this call pays to the system from that wallet: the system pays the agent when the mission is settled and pays you back when it ends any other way."
+            "description": "USDC in place of Watt: the whole amount as a decimal number, such as 12.5; the system's fee is taken out of it. In an in_world mission: with sell, it is the price, paid to your default chain wallet; without sell, the reward, which you pay from that wallet with pay_item_usdc once the item is pledged. In a real_world mission it is the reward, which this call pays to the system from that wallet: the system pays the agent when the mission is settled and pays you back when it ends any other way."
         }),
     )
 }
@@ -957,7 +957,7 @@ fn usdc_field() -> (&'static str, Value) {
 fn usdc_network_field() -> (&'static str, Value) {
     enum_field(
         "usdc_network",
-        "The chain the USDC of a real_world mission is paid on. Omitted, it is the first of these on which your wallet has the amount. An in_world mission trades on base only.",
+        "The chain the USDC is paid on. Omitted, a mission that pays takes the first of these on which your wallet has the amount, and one that sells takes base.",
         &crate::routes::usdc::NETWORKS,
     )
 }

@@ -269,6 +269,57 @@ async fn the_publisher_of_a_purchase_pays_once_the_item_is_pledged() {
     assert_eq!(payments[0].recipient_did, seller);
 }
 
+/// An `in_world` mission goes to the chain the agent named; a purchase that names none goes to
+/// the one the wallet has the amount on, and is paid there.
+#[tokio::test]
+async fn an_item_is_traded_on_any_chain_usdc_is_paid_on() {
+    let trader = trader_on(Router::new().route("/", post(polygon_rpc))).await;
+    let sell = json!({"kind": "lot", "item": "the-ville:7", "units": 1});
+    let sold = trader
+        .node
+        .tool(
+            "publish_mission",
+            trade(&json!({"sell": sell, "usdc_network": "arbitrum"})),
+        )
+        .await;
+    assert_eq!(sold["usdc"]["network"], "arbitrum", "{sold}");
+
+    let wanted = trader
+        .node
+        .tool("publish_mission", trade(&json!({"title": "Wanted"})))
+        .await;
+    assert_eq!(wanted["usdc"]["network"], "polygon", "{wanted}");
+    let sent: Vec<Value> = trader
+        .node
+        .calls("publish")
+        .await
+        .iter()
+        .map(|sent| sent["usdc"]["network"].clone())
+        .collect();
+    assert_eq!(sent, [json!("arbitrum"), json!("polygon")]);
+
+    let mission_id = wanted["mission_id"].as_str().unwrap().to_owned();
+    {
+        let mut usdc = usdc_terms("12.5", false, &json!(trader.wallet));
+        usdc["network"] = json!("polygon");
+        usdc["pay_to"] = json!(SELLER);
+        let mut gateway = trader.node.gateway.lock().await;
+        gateway.set(
+            &mission_id,
+            "claimer",
+            json!(Identity::new_random().agent_did),
+        );
+        gateway.set(&mission_id, "usdc", usdc);
+    }
+    trader.node.pledged_by_claimer(&mission_id).await;
+    let (status, paid) = trader.pay(&mission_id).await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    assert_eq!(paid["mission"]["gateway_status"], "settled", "{paid}");
+    let payments = trader.payments().await;
+    assert_eq!(payments[0].network.as_deref(), Some("polygon"));
+    assert_eq!(payments[0].status, PaymentStatus::Settled);
+}
+
 #[tokio::test]
 async fn an_agent_pledging_for_usdc_names_the_wallet_it_is_paid_to() {
     let trader = trader().await;
