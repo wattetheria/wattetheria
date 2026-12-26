@@ -498,6 +498,135 @@ pub(crate) async fn prepare_x402_transfer_authorization(
     }))
 }
 
+/// A token this node pays by signed authorizations, with what it signs them under. It comes
+/// from this node's own chain table: what somebody else says of a token is never signed.
+pub(crate) struct AuthorizedToken {
+    chain: &'static SupportedChain,
+    token: &'static ChainToken,
+    domain: &'static Eip3009Domain,
+}
+
+impl AuthorizedToken {
+    pub(crate) fn find(network: &str, symbol: &str) -> Option<Self> {
+        let chain = supported_chain(network)?;
+        let token = chain.tokens.iter().find(|token| token.symbol == symbol)?;
+        Some(Self {
+            chain,
+            token,
+            domain: token.eip3009.as_ref()?,
+        })
+    }
+
+    /// Whether `chain_id` and `asset` name this very token.
+    pub(crate) fn is(&self, chain_id: Option<u64>, asset: Option<&str>) -> bool {
+        chain_id == Some(self.chain.chain_id)
+            && asset.is_some_and(|asset| asset.eq_ignore_ascii_case(self.token.address))
+    }
+
+    pub(crate) const fn caip2(&self) -> &'static str {
+        self.chain.caip2
+    }
+
+    pub(crate) const fn address(&self) -> &'static str {
+        self.token.address
+    }
+
+    /// An amount in base units as the decimal number people read.
+    pub(crate) fn decimal(&self, amount: u128) -> String {
+        format_units(amount, self.token.decimals)
+    }
+
+    /// The base units of a decimal amount such as `12.5`; `None` when it is no such number or
+    /// is finer than the token.
+    pub(crate) fn units(&self, amount: &str) -> Option<u128> {
+        let (whole, part) = amount.split_once('.').unwrap_or((amount, ""));
+        let decimals = self.token.decimals as usize;
+        let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty() || part.len() > decimals || !digits(whole) || !digits(part) {
+            return None;
+        }
+        format!("{whole}{part:0<decimals$}").parse().ok()
+    }
+
+    /// What the wallet `owner` holds of it, in base units.
+    pub(crate) async fn balance_of(&self, owner: &str) -> Result<u128> {
+        let rpc_url = chain_rpc_url(self.chain);
+        erc20_balance_of(&rpc_client()?, &rpc_url, self.token.address, owner).await
+    }
+}
+
+/// One transfer to sign, under a nonce the payee's side chose.
+pub(crate) struct NamedTransfer {
+    pub(crate) to: String,
+    pub(crate) value: u128,
+    pub(crate) nonce: String,
+}
+
+/// Signs each of `transfers` from the wallet `payer`, all valid for the next few minutes, and
+/// sends nothing. With `check_balance`, refuses when the wallet does not hold their sum.
+pub(crate) async fn sign_transfers(
+    data_dir: &Path,
+    token: &AuthorizedToken,
+    payer: &str,
+    transfers: &[NamedTransfer],
+    check_balance: bool,
+) -> Result<Vec<Value>> {
+    let client = rpc_client()?;
+    let rpc_url = chain_rpc_url(token.chain);
+    if check_balance {
+        ensure_chain_and_token_balance(
+            &client,
+            &rpc_url,
+            token.chain.chain_id,
+            TokenHolding {
+                network: token.chain.network,
+                token: token.token.address,
+                currency: token.token.symbol,
+                owner: payer,
+                amount: transfers.iter().map(|transfer| transfer.value).sum(),
+            },
+        )
+        .await?;
+    }
+    let valid_before = latest_block_timestamp(&client, &rpc_url)
+        .await?
+        .saturating_add(AUTHORIZATION_VALIDITY_SECS);
+    let secret = export_payment_secret(data_dir, payer)?;
+    transfers
+        .iter()
+        .map(|transfer| {
+            let nonce: [u8; 32] = hex::decode(transfer.nonce.trim_start_matches("0x"))
+                .context("decode transfer nonce")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("transfer nonce must be 32 bytes"))?;
+            let authorization = TransferAuthorization {
+                from: decode_evm_address(payer)?,
+                to: decode_evm_address(&transfer.to)?,
+                value: transfer.value,
+                valid_after: 0,
+                valid_before,
+                nonce,
+            };
+            let signature = sign_transfer_authorization(
+                token.domain,
+                token.chain.chain_id,
+                decode_evm_address(token.token.address)?,
+                &authorization,
+                secret,
+            )?;
+            Ok(json!({
+                "from": payer,
+                "to": transfer.to,
+                "value": u64::try_from(transfer.value).context("transfer amount is too large")?,
+                "valid_after": 0,
+                "valid_before": valid_before,
+                "nonce": transfer.nonce,
+                "signature": signature,
+            }))
+        })
+        .collect()
+}
+
 /// The x402 settle request that asks a relay to send the authorization stored in `receipt`.
 pub(crate) fn relay_settle_request(payment: &PaymentTransaction, receipt: &Value) -> Result<Value> {
     let config = resolve_chain_config(payment)?;

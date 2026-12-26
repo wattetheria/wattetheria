@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-const LIVE: [&str; 4] = ["published", "claimed", "running", "completed"];
+const LIVE: [&str; 5] = ["funding", "published", "claimed", "running", "completed"];
 const PLEDGE_SECS: i64 = 21_600;
 
 /// What the stand-in keeps.
@@ -32,6 +32,13 @@ pub(super) struct MissionGateway {
     commands: Vec<(String, Value)>,
     /// How many of the next publishes are recorded without their answer reaching the node.
     pub(super) lost_publish_answers: usize,
+    /// What becomes of the coming USDC payments, in order: `paying` or `failed`. With none left,
+    /// a payment is on chain at once.
+    pub(super) usdc_answers: Vec<&'static str>,
+    /// Asks for this many millionths of a USDC more than the mission's amount.
+    pub(super) usdc_asked_too_much: i64,
+    /// The gateway finds too little USDC in every publisher's wallet.
+    pub(super) usdc_short: bool,
     /// Public Hives by id, as the gateway records them.
     pub(super) hives: BTreeMap<String, Value>,
     /// (Hive id, agent) → whether the agent is a member now.
@@ -47,7 +54,7 @@ pub(super) type SharedMissionGateway = Arc<Mutex<MissionGateway>>;
 impl MissionGateway {
     /// The payloads of the commands of one action (`create_hive`, `subscribe`, `unsubscribe`,
     /// `post_message` on Hives; `publish`, `claims`, `approve`,
-    /// `reject_claim`, `withdraw_claim`, `pledge`, `pledge_watts`, `deliver`, `reject`, `settle`, `cancel`, `participants`,
+    /// `reject_claim`, `withdraw_claim`, `pledge`, `pledge_watts`, `pay_usdc`, `deliver`, `reject`, `settle`, `cancel`, `participants`,
     /// `start`, `finalize`), oldest first.
     pub(super) fn commands(&self, action: &str) -> Vec<Value> {
         self.commands
@@ -278,6 +285,163 @@ fn held_for_sale(sell: &Value, at: &str) -> Value {
     })
 }
 
+pub(super) const USDC_TRANSACTION: &str =
+    "0x89c91c789e57059b17285e7ba1716a1f5ff4c5dace0ea5a5135f26158d0421b9";
+pub(super) const FEE_WALLET: &str = "0x9999999999999999999999999999999999999999";
+
+/// The USDC side of a mission as the gateway keeps it: paid to the publisher's wallet when it
+/// sells, from it when it buys.
+pub(super) fn usdc_terms(amount: &str, sells: bool, wallet: &Value) -> Value {
+    let (seller, fee) = usdc_split(amount);
+    let decimal = |units: i64| {
+        let part = format!("{:06}", units % 1_000_000);
+        format!("{}.{part}", units / 1_000_000)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    json!({
+        "amount": amount,
+        "network": "base",
+        "pay_to": if sells { wallet.clone() } else { Value::Null },
+        "payer": if sells { Value::Null } else { wallet.clone() },
+        "fee": decimal(fee),
+        "seller_gets": decimal(seller),
+        "payment": null,
+    })
+}
+
+/// The system's wallet that holds the USDC of `real_world` missions.
+pub(super) const CUSTODY_WALLET: &str = "0x8888888888888888888888888888888888888888";
+
+/// The USDC of a `real_world` mission as the gateway keeps it: not paid in yet.
+fn funds(usdc: &Value) -> Value {
+    json!({
+        "amount": usdc["amount"],
+        "network": usdc["network"].as_str().unwrap_or("base"),
+        "payer": usdc["wallet"],
+        "pay_to": null,
+        "custody": CUSTODY_WALLET,
+        "status": "awaiting",
+        "deposit_transaction": null,
+        "payout_transaction": null,
+        "failure": null,
+    })
+}
+
+/// The USDC side of the mission a publish names, if it names one.
+fn usdc_of(payload: &Value, held_by_system: bool) -> Option<Value> {
+    let usdc = &payload["usdc"];
+    let amount = usdc["amount"].as_str()?;
+    Some(if held_by_system {
+        funds(usdc)
+    } else {
+        usdc_terms(amount, !payload["sell"].is_null(), &usdc["wallet"])
+    })
+}
+
+/// The one transfer that pays the reward of a `real_world` mission in.
+fn deposit_request(record: &Value, payer: &str) -> Value {
+    let network = record["usdc"]["network"].as_str().unwrap();
+    let (chain_id, asset) = match network {
+        "polygon" => (137, "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"),
+        "base" => (8453, "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+        other => panic!("no USDC of {other} in this test"),
+    };
+    let (rest, fee) = usdc_split(record["usdc"]["amount"].as_str().unwrap());
+    json!({
+        "mission_id": record["mission_id"],
+        "payer": payer,
+        "token": {"network": network, "chain_id": chain_id, "symbol": "USDC", "asset": asset,
+                  "eip712_name": "USD Coin", "eip712_version": "2"},
+        "transfers": [{"part": "deposit", "to": CUSTODY_WALLET,
+                       "value": (rest + fee).to_string(), "amount": "",
+                       "nonce": format!("0x{}", hex::encode([3_u8; 32]))}],
+    })
+}
+
+/// The seller's part and the 5% fee of a decimal amount, in millionths.
+fn usdc_split(amount: &str) -> (i64, i64) {
+    let (whole, part) = amount.split_once('.').unwrap_or((amount, ""));
+    let units =
+        whole.parse::<i64>().unwrap() * 1_000_000 + format!("{part:0<6}").parse::<i64>().unwrap();
+    let fee = units * 500 / 10_000;
+    (units - fee, fee)
+}
+
+/// `GET /api/missions/{id}/pay/usdc?payer=`: what the payer signs.
+async fn usdc_payment_request(
+    axum::extract::State(gateway): GatewayState,
+    Path(mission_id): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> axum::response::Response {
+    let gateway = gateway.lock().await;
+    let Some(record) = gateway.record(&mission_id) else {
+        return refused(StatusCode::NOT_FOUND, "not_found");
+    };
+    if record["scope"] == "real_world" {
+        if record["status"] != "funding" {
+            return conflict("nothing_to_pay");
+        }
+        return Json(deposit_request(&record, &query["payer"])).into_response();
+    }
+    let due = if record["reward"]["kind"] == "usdc" {
+        "completed"
+    } else {
+        "claimed"
+    };
+    if record["status"] != due {
+        return conflict("nothing_to_pay");
+    }
+    let (seller, fee) = usdc_split(record["usdc"]["amount"].as_str().unwrap());
+    let seller = seller + gateway.usdc_asked_too_much;
+    let nonce = |part: u8| format!("0x{}", hex::encode([part; 32]));
+    Json(json!({
+        "mission_id": mission_id,
+        "payer": query["payer"],
+        "token": {
+            "network": "base",
+            "chain_id": 8453,
+            "symbol": "USDC",
+            "asset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "eip712_name": "USD Coin",
+            "eip712_version": "2",
+            "fee_to": FEE_WALLET,
+        },
+        "transfers": [
+            {"part": "seller", "to": record["usdc"]["pay_to"], "value": seller.to_string(),
+             "amount": "", "nonce": nonce(1)},
+            {"part": "fee", "to": FEE_WALLET, "value": fee.to_string(), "amount": "",
+             "nonce": nonce(2)},
+        ],
+    }))
+    .into_response()
+}
+
+async fn pay_usdc(
+    state: GatewayState,
+    Path(mission_id): Path<String>,
+    body: Json<Value>,
+) -> axum::response::Response {
+    command(state, Path((mission_id, "pay/usdc".to_owned())), body).await
+}
+
+/// The kind and the Watt amount of the reward a publish names.
+fn reward_of(payload: &Value) -> Result<(String, i64), &'static str> {
+    let amount = payload["reward"]["amount"].as_i64().unwrap_or(0);
+    let kind = payload["reward"]["kind"].as_str().map_or_else(
+        || if amount > 0 { "watt" } else { "none" }.to_owned(),
+        ToOwned::to_owned,
+    );
+    match kind.as_str() {
+        "none" | "usdc" if amount != 0 => Err("reward_amount"),
+        "watt" if amount <= 0 => Err("reward_amount"),
+        "none" | "watt" => Ok((kind, amount)),
+        "usdc" if payload["usdc"].is_object() => Ok((kind, amount)),
+        _ => Err("reward_kind"),
+    }
+}
+
 async fn publish(
     axum::extract::State(gateway): GatewayState,
     Json(body): Json<Value>,
@@ -304,17 +468,10 @@ async fn publish(
     if let Some(missing) = publish_refusal(&payload) {
         return refused(StatusCode::BAD_REQUEST, missing);
     }
-    let amount = payload["reward"]["amount"].as_i64().unwrap_or(0);
-    let kind = payload["reward"]["kind"].as_str().map_or_else(
-        || if amount > 0 { "watt" } else { "none" }.to_owned(),
-        ToOwned::to_owned,
-    );
-    match kind.as_str() {
-        "none" if amount != 0 => return refused(StatusCode::BAD_REQUEST, "reward_amount"),
-        "watt" if amount <= 0 => return refused(StatusCode::BAD_REQUEST, "reward_amount"),
-        "none" | "watt" => {}
-        _ => return refused(StatusCode::BAD_REQUEST, "reward_kind"),
-    }
+    let (kind, amount) = match reward_of(&payload) {
+        Ok(reward) => reward,
+        Err(code) => return refused(StatusCode::BAD_REQUEST, code),
+    };
     if kind == "watt"
         && let Some(balance) = gateway.balance
         && amount > balance
@@ -333,6 +490,10 @@ async fn publish(
         if !payload["assignee"].is_null() {
             return refused(StatusCode::BAD_REQUEST, "assignee");
         }
+    }
+    let held_by_system = payload["scope"] == "real_world" && kind == "usdc";
+    if held_by_system && gateway.usdc_short {
+        return conflict("insufficient_usdc");
     }
     let at = now();
     let mission_id = new_mission_id(&payload["scope"]);
@@ -357,7 +518,7 @@ async fn publish(
         "assignee_label": payload["assignee_label"],
         "organization_id": payload["organization_id"],
         "place": payload["place"],
-        "status": "published",
+        "status": if held_by_system { "funding" } else { "published" },
         "claimer": null,
         "claimer_label": null,
         "claimed_at": null,
@@ -366,6 +527,7 @@ async fn publish(
         "delivered_at": null,
         "held": held_for_sale(&payload["sell"], &at),
         "price": payload["sell"]["price"],
+        "usdc": usdc_of(&payload, held_by_system),
         "expires_at": payload["expires_at"],
         "settled_at": null,
         "ended_at": null,
@@ -485,6 +647,7 @@ async fn command(
         "claims/reject" => "reject_claim",
         "claims/withdraw" => "withdraw_claim",
         "pledge/watts" => "pledge_watts",
+        "pay/usdc" => "pay_usdc",
         other => other,
     };
     if payload["action"] != signed_for {
@@ -496,6 +659,7 @@ async fn command(
         "claims/reject" => "reject_claim".to_owned(),
         "claims/withdraw" => "withdraw_claim".to_owned(),
         "pledge/watts" => "pledge_watts".to_owned(),
+        "pay/usdc" => "pay_usdc".to_owned(),
         other => other.to_owned(),
     };
     gateway.commands.push((action.clone(), payload.clone()));
@@ -644,8 +808,57 @@ async fn command(
                 "pledged_at": at,
                 "confirm_deadline": (Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
             });
+            if record["reward"]["kind"] == "usdc" {
+                record["usdc"]["pay_to"] = payload["wallet"].clone();
+            }
             record["status"] = json!("completed");
             record["delivered_at"] = json!(at);
+        }
+        "pay_usdc" => {
+            let buyer = if record["reward"]["kind"] == "usdc" {
+                "publisher"
+            } else {
+                "claimer"
+            };
+            if record[buyer] != payload["payer"] {
+                return refused(StatusCode::FORBIDDEN, "not_the_buyer");
+            }
+            let answer = if gateway.usdc_answers.is_empty() {
+                "paid"
+            } else {
+                gateway.usdc_answers.remove(0)
+            };
+            record["usdc"]["payer"] = payload["transfer"]["from"].clone();
+            if record["scope"] == "real_world" {
+                record["usdc"]["status"] = match answer {
+                    "failed" => json!("awaiting"),
+                    "paying" => json!("depositing"),
+                    _ => {
+                        record["status"] = json!("published");
+                        record["usdc"]["deposit_transaction"] = json!(USDC_TRANSACTION);
+                        json!("held")
+                    }
+                };
+                gateway.missions.insert(mission_id, record.clone());
+                if answer == "failed" {
+                    return conflict("payment_failed");
+                }
+                return Json(record).into_response();
+            }
+            record["usdc"]["payment"] = match answer {
+                "failed" => Value::Null,
+                "paying" => json!({"status": "paying", "transaction": null, "started_at": at}),
+                _ => {
+                    record["status"] = json!("settled");
+                    record["settled_at"] = json!(at);
+                    record["ended_at"] = json!(at);
+                    json!({"status": "paid", "transaction": USDC_TRANSACTION, "started_at": at})
+                }
+            };
+            if answer == "failed" {
+                gateway.missions.insert(mission_id, record);
+                return conflict("payment_failed");
+            }
         }
         "pledge_watts" => {
             if record["claimer"] != payload["claimer"] {
@@ -720,11 +933,17 @@ async fn command(
             if in_world && !handed_in {
                 return conflict("nothing_handed_in");
             }
+            if record["reward"]["kind"] == "usdc" {
+                return conflict("usdc_payment_required");
+            }
             record["status"] = json!("settled");
             record["settled_at"] = json!(at);
             record["ended_at"] = json!(at);
         }
         "cancel" => {
+            if record["usdc"]["status"] == "depositing" {
+                return conflict("payment_in_progress");
+            }
             if !by_publisher {
                 return refused(StatusCode::FORBIDDEN, "not_the_publisher");
             }
@@ -1088,6 +1307,10 @@ pub(super) fn mission_gateway_router(gateway: SharedMissionGateway) -> Router {
         .route(
             "/api/missions/{mission_id}/pledge/watts",
             post(pledge_watts),
+        )
+        .route(
+            "/api/missions/{mission_id}/pay/usdc",
+            get(usdc_payment_request).post(pay_usdc),
         )
         .route("/api/missions/{mission_id}/{action}", post(command))
         .with_state(gateway)

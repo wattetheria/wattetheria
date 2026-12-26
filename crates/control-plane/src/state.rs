@@ -726,6 +726,12 @@ pub struct MissionPublishBody {
     /// An item to sell at a price, in place of a reward.
     #[serde(default)]
     pub sell: Option<MissionSale>,
+    /// USDC the mission is paid in, a decimal number: the price with `sell`, the reward without.
+    #[serde(default)]
+    pub usdc: Option<String>,
+    /// The chain the USDC is paid on; the first one the wallet has it on when absent.
+    #[serde(default)]
+    pub usdc_network: Option<String>,
     pub payload: Value,
     #[serde(default)]
     pub settlement_delegation: Option<Value>,

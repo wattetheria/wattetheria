@@ -43,6 +43,7 @@ pub mod routes {
     pub(crate) mod mcp;
     pub(crate) mod message_validation;
     pub(crate) mod mission_trade;
+    pub(crate) mod mission_usdc;
     pub(crate) mod missions;
     pub(crate) mod network;
     pub(crate) mod network_agent_owner;
@@ -60,6 +61,8 @@ pub mod routes {
     pub(crate) mod space;
     pub(crate) mod supervision;
     pub(crate) mod topics;
+    pub(crate) mod usdc;
+    pub(crate) mod usdc_market;
     pub(crate) mod wallet;
 }
 mod state;
@@ -824,6 +827,14 @@ fn mission_lifecycle_router() -> Router<ControlPlaneState> {
         .route(
             "/v1/wattetheria/missions/{mission_id}/pledge/watts",
             post(routes::mission_trade::mission_pledge_watts_by_id),
+        )
+        .route(
+            "/v1/wattetheria/missions/{mission_id}/pay/usdc",
+            post(routes::mission_usdc::mission_pay_usdc_by_id),
+        )
+        .route(
+            "/v1/wattetheria/market/buy/usdc",
+            post(routes::usdc_market::buy_item_usdc),
         )
         .route(
             "/v1/wattetheria/missions/{mission_id}/claims/reject",

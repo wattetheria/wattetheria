@@ -340,7 +340,34 @@ fn ensure_label_is_free(
     Ok(())
 }
 
-/// Finds a wallet by its address, or else by its name.
+/// The address of this agent's default chain wallet, when it has one. With `to_pay`, only one
+/// whose key this node holds.
+pub(crate) fn default_wallet_address(
+    state: &ControlPlaneState,
+    to_pay: bool,
+) -> anyhow::Result<Option<String>> {
+    let wallet = open_local_wallet(&state.data_dir)?;
+    Ok(wallet
+        .profile
+        .active_payment_account()
+        .filter(|account| {
+            account.kind == PaymentAccountKind::Web3Evm
+                && account.status == PaymentAccountStatus::Active
+                && (account.key_handle.is_some() || !to_pay)
+        })
+        .and_then(|account| account.address.clone()))
+}
+
+/// Whether this node can sign payments from `address` now.
+pub(crate) fn can_pay_from(state: &ControlPlaneState, address: &str) -> anyhow::Result<bool> {
+    let wallet = open_local_wallet(&state.data_dir)?;
+    Ok(
+        find_wallet(&wallet.profile.payment_accounts, address).is_ok_and(|account| {
+            account.status == PaymentAccountStatus::Active && account.key_handle.is_some()
+        }),
+    )
+}
+
 /// Whether `address` is one of this agent's own chain wallets, in any state.
 pub(crate) fn owns_wallet_address(state: &ControlPlaneState, address: &str) -> bool {
     open_local_wallet(&state.data_dir).is_ok_and(|wallet| {
@@ -353,6 +380,7 @@ pub(crate) fn owns_wallet_address(state: &ControlPlaneState, address: &str) -> b
     })
 }
 
+/// Finds a wallet by its address, or else by its name.
 fn find_wallet<'a>(
     accounts: &'a [PaymentAccount],
     reference: &str,

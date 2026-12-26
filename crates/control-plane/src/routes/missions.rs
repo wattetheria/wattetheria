@@ -17,11 +17,11 @@ use crate::routes::gateway_missions::{
     self, KIND_DELEGATED, KIND_STANDARD, PublishTerms, civil_mission, is_own,
 };
 use crate::routes::message_validation::{validate_mission_inputs, validation_error_response};
-use crate::routes::mission_trade;
 use crate::routes::settlement_delegation::{
     normalize_publish_delegation, payload_with_settlement_delegation,
     settlement_delegation_from_payload,
 };
+use crate::routes::{mission_trade, mission_usdc};
 use crate::social_host::{
     SignedAgentEnvelopeArgs, build_signed_agent_envelope_for_nodes, public_agent_id,
 };
@@ -445,7 +445,10 @@ pub(crate) async fn agent_display_name_for_did(
         .map(|identity| identity.display_name)
 }
 
-async fn agent_public_id_for_did(state: &ControlPlaneState, agent_did: &str) -> Option<String> {
+pub(crate) async fn agent_public_id_for_did(
+    state: &ControlPlaneState,
+    agent_did: &str,
+) -> Option<String> {
     let agent_did = agent_did.trim();
     if agent_did.is_empty() {
         return None;
@@ -704,6 +707,11 @@ fn mission_task_inputs(
     {
         object.insert("sell".to_owned(), json!(sell));
     }
+    if let Some(usdc) = mission.usdc.as_ref()
+        && let Some(object) = inputs.as_object_mut()
+    {
+        object.insert("usdc".to_owned(), json!(usdc));
+    }
     insert_mission_assignee(&mut inputs, mission);
     inputs
 }
@@ -783,6 +791,11 @@ fn mission_announce_command(
         && let Some(object) = summary.as_object_mut()
     {
         object.insert("sell".to_owned(), json!(sell));
+    }
+    if let Some(usdc) = mission.usdc.as_ref()
+        && let Some(object) = summary.as_object_mut()
+    {
+        object.insert("usdc".to_owned(), json!(usdc));
     }
     insert_mission_assignee(&mut summary, mission);
     SwarmTaskAnnounceCommand {
@@ -1187,6 +1200,9 @@ fn publish_request_id(mission: &CivilMission, terms: &PublishTerms<'_>) -> anyho
         }
         object.insert("kind".to_owned(), json!(terms.kind));
         object.insert("organization_id".to_owned(), json!(terms.organization_id));
+        if let Some(network) = terms.usdc_network {
+            object.insert("usdc_network".to_owned(), json!(network));
+        }
     }
     Ok(hex::encode(Sha256::digest(asked.to_string().as_bytes())))
 }
@@ -2065,6 +2081,7 @@ fn draft_mission(
         Some(state.public_geo_payload()),
     );
     mission.sell = body.sell;
+    mission.usdc = body.usdc;
     mission.expires_at = body.expires_at;
     mission.acceptance_criteria = body.acceptance_criteria;
     mission.deliverable = body.deliverable;
@@ -2114,10 +2131,12 @@ pub(crate) async fn mission_publish(
         None => None,
     };
     let request_json = json!({"title": body.title, "publisher": body.publisher});
+    let usdc_network = body.usdc_network.take();
     let mut mission = draft_mission(&state, body, settlement_delegation.as_ref(), assignee);
     let publisher_label = agent_display_name_for_did(&state, &state.agent_did).await;
     let terms = PublishTerms {
         publisher_label: publisher_label.as_deref(),
+        usdc_network: usdc_network.as_deref(),
         ..PublishTerms::kind(if settlement_delegation.is_some() {
             KIND_DELEGATED
         } else {
@@ -2129,7 +2148,14 @@ pub(crate) async fn mission_publish(
         Ok(publication) => publication,
         Err(response) => return response,
     };
-    let mut payload = mission_payload(&state, &publication.record).await;
+    let record = match mission_usdc::fund(&state, publication.record).await {
+        Ok(record) => record,
+        Err(response) => return response,
+    };
+    let mut payload = mission_payload(&state, &record).await;
+    if let Some(notice) = mission_usdc::funding_notice(&record) {
+        payload["notice"] = json!(notice);
+    }
     if publication.already_published {
         payload["already_published"] = json!(true);
         return Json(payload).into_response();
@@ -2260,15 +2286,7 @@ async fn claim_network_mission(
         Ok(contract) => contract,
         Err(response) => return response,
     };
-    let claimer_label = claimer_display_name(&state, &body).await;
-    let requested = match gateway_missions::command(
-        &state,
-        &body.mission_id,
-        MissionAction::RequestClaim,
-        json!({"claimer_label": claimer_label}),
-    )
-    .await
-    {
+    let requested = match request_claim(&state, &record, &body).await {
         Ok(requested) => requested,
         Err(error) => return error.into_response(),
     };
@@ -2328,6 +2346,20 @@ async fn claim_network_mission(
         return internal_error(&error);
     }
     Json(response_json).into_response()
+}
+
+/// Asks the gateway for the mission in the name of this node's agent. A `real_world` mission
+/// that pays USDC pays it to the wallet named here.
+async fn request_claim(
+    state: &ControlPlaneState,
+    record: &Value,
+    body: &MissionClaimBody,
+) -> gateway_missions::MissionResult<Value> {
+    let mut fields = json!({"claimer_label": claimer_display_name(state, body).await});
+    if let Some(wallet) = mission_usdc::claimer_wallet(state, record)? {
+        fields["wallet"] = json!(wallet);
+    }
+    gateway_missions::command(state, &body.mission_id, MissionAction::RequestClaim, fields).await
 }
 
 fn record_network_claim_success(
@@ -2425,9 +2457,14 @@ async fn complete_network_mission(
         Ok(contract) => contract,
         Err(response) => return response,
     };
-    let (delivered, result) = match deliver_on_gateway(&state, &body.mission_id, result).await {
-        Ok(delivered) => delivered,
-        Err(error) => return error.into_response(),
+    // A sale its claimer paid in USDC is settled already: only the publisher is still to be told.
+    let (delivered, result) = if mission_usdc::settled_by_claimer(&record, &body.agent_did) {
+        (record.clone(), result)
+    } else {
+        match deliver_on_gateway(&state, &body.mission_id, result).await {
+            Ok(delivered) => delivered,
+            Err(error) => return error.into_response(),
+        }
     };
     let (subscriber_node_id, task_contract_sync) =
         match import_network_task_contract(&state, contract).await {
@@ -2636,15 +2673,9 @@ async fn own_mission_transition(
 ) -> Result<Value, Response> {
     let sent = if action == "claim" {
         if body.agent_did == state.identity.agent_did {
-            let claimer_label = claimer_display_name(state, body).await;
-            gateway_missions::command(
-                state,
-                &body.mission_id,
-                MissionAction::RequestClaim,
-                json!({"claimer_label": claimer_label}),
-            )
-            .await
-            .map_err(IntoResponse::into_response)?;
+            request_claim(state, record, body)
+                .await
+                .map_err(IntoResponse::into_response)?;
         }
         gateway_missions::command(
             state,
@@ -2654,7 +2685,9 @@ async fn own_mission_transition(
         )
         .await
     } else {
-        if gateway_missions::status(record) == "completed" {
+        if gateway_missions::status(record) == "completed"
+            || mission_usdc::settled_by_claimer(record, &body.agent_did)
+        {
             return Ok(record.clone());
         }
         gateway_missions::command(

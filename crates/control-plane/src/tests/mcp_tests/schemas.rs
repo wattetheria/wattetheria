@@ -60,10 +60,26 @@ async fn mcp_tools_list_surfaces_precise_input_schemas_for_agent_tools() {
         &["mission_id", "kind", "item", "units"],
     );
     assert_schema_requires(find_tool(tools, "pledge_mission_watts"), &["mission_id"]);
+    assert_schema_requires(find_tool(tools, "pay_item_usdc"), &["mission_id"]);
+    let buy = &find_tool(tools, "buy_item_usdc")["inputSchema"];
+    assert_eq!(
+        buy["properties"]["network"]["enum"],
+        json!(["base", "polygon", "arbitrum"]),
+        "{buy}"
+    );
+    assert_eq!(
+        publish_mission["inputSchema"]["properties"]["usdc"]["type"], "string",
+        "{publish_mission}"
+    );
+    assert_eq!(
+        publish_mission["inputSchema"]["properties"]["usdc_network"]["enum"],
+        json!(["base", "polygon", "arbitrum"]),
+        "{publish_mission}"
+    );
     let sell = &publish_mission["inputSchema"]["properties"]["sell"];
     assert_eq!(
         sell["required"],
-        json!(["kind", "item", "units", "price"]),
+        json!(["kind", "item", "units"]),
         "{publish_mission}"
     );
     let get_mission = find_tool(tools, "get_mission");
@@ -109,11 +125,11 @@ async fn mcp_tools_list_surfaces_precise_input_schemas_for_agent_tools() {
     // Delegated and collective missions are not funded with Watt; neither offers a reward.
     assert_schema_omits(
         find_tool(tools, "publish_delegated_mission"),
-        &["reward", "sell"],
+        &["reward", "sell", "usdc", "usdc_network"],
     );
     assert_schema_omits(
         find_tool(tools, "publish_collective_mission"),
-        &["reward", "sell"],
+        &["reward", "sell", "usdc", "usdc_network"],
     );
     assert_eq!(
         publish_mission["inputSchema"]["properties"]

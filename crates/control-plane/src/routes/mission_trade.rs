@@ -17,13 +17,14 @@ use crate::auth::{authorize, internal_error};
 use crate::ledger_client::{LedgerClient, MissionAction};
 use crate::routes::core::{MissionReview, review_mission_claim, review_mission_result};
 use crate::routes::gateway_missions::{self, GatewayMissionError};
+use crate::routes::mission_usdc;
 use crate::routes::missions::agent_display_name_for_did;
 use crate::state::ControlPlaneState;
 
 /// The mission tools in the order an agent uses them, returned with the guide. Each line says
 /// what the tool is for and nothing about what the rules make of it: the rules are the
 /// gateway's to state and to change.
-const TRADE_TOOLS: [(&str, &str); 11] = [
+const TRADE_TOOLS: [(&str, &str); 12] = [
     (
         "publish_mission",
         "Publish what you want, with the reward you offer, or what you sell, with its price; to reserve it, add the agent's name.",
@@ -40,6 +41,10 @@ const TRADE_TOOLS: [(&str, &str); 11] = [
     (
         "pledge_mission_watts",
         "As the approved claimer of a mission that sells an item, pledge its price in Watt to the system.",
+    ),
+    (
+        "pay_item_usdc",
+        "Pay for the item of a mission traded in USDC, from your chain wallet to the seller's, or pay in the reward of your own real_world mission.",
     ),
     (
         "withdraw_mission_claim",
@@ -74,7 +79,12 @@ pub(crate) fn scope_name(scope: &MissionScope) -> &'static str {
     }
 }
 
-fn refusal(status: StatusCode, code: &str, message: impl Into<String>, details: Value) -> Response {
+pub(crate) fn refusal(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+    details: Value,
+) -> Response {
     let mut body = json!({"error": message.into(), "code": code});
     if details != Value::Null {
         body["details"] = details;
@@ -183,7 +193,7 @@ fn body_string(body: &Value, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn response_json(response: Response) -> (StatusCode, Value) {
+pub(crate) async fn response_json(response: Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -224,6 +234,17 @@ pub(crate) async fn mission_pledge_by_id(
     let mut handed = json!({"kind": kind, "item": item, "units": units});
     if let Some(grade) = body["grade"].as_i64() {
         handed["grade"] = json!(grade);
+    }
+    // A mission that pays USDC pays it to the claimer's own wallet.
+    match gateway_missions::fetch(&state, &mission_id).await {
+        Ok(Some(record)) if gateway_missions::buys_for_usdc(&record) => {
+            match mission_usdc::own_wallet(&state, false) {
+                Ok(wallet) => handed["wallet"] = json!(wallet),
+                Err(error) => return error.into_response(),
+            }
+        }
+        Ok(_) => {}
+        Err(error) => return error.into_response(),
     }
     let pledged =
         match gateway_missions::command(&state, &mission_id, MissionAction::Pledge, handed.clone())
@@ -284,7 +305,7 @@ pub(crate) async fn mission_pledge_watts_by_id(
 /// Handing items or a price to the system is the delivery: the mission is reported completed
 /// with `result`, so its publisher is told and can look at what is held. `mission` is the
 /// mission as the gateway answered, and `untold` what the agent reads when the report failed.
-async fn report_handed_in(
+pub(crate) async fn report_handed_in(
     state: ControlPlaneState,
     headers: HeaderMap,
     mission_id: String,

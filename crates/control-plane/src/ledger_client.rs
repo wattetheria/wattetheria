@@ -91,6 +91,7 @@ pub enum MissionAction {
     WithdrawClaim,
     Pledge,
     PledgeWatts,
+    PayUsdc,
     Deliver,
     Reject,
     Settle,
@@ -106,6 +107,7 @@ impl MissionAction {
             Self::WithdrawClaim => "claims/withdraw",
             Self::Pledge => "pledge",
             Self::PledgeWatts => "pledge/watts",
+            Self::PayUsdc => "pay/usdc",
             Self::Deliver => "deliver",
             Self::Reject => "reject",
             Self::Settle => "settle",
@@ -123,6 +125,7 @@ impl MissionAction {
             Self::WithdrawClaim => "withdraw_claim",
             Self::Pledge => "pledge",
             Self::PledgeWatts => "pledge_watts",
+            Self::PayUsdc => "pay_usdc",
             Self::Deliver => "deliver",
             Self::Reject => "reject",
             Self::Settle => "settle",
@@ -135,6 +138,7 @@ impl MissionAction {
             Self::RequestClaim | Self::WithdrawClaim | Self::Pledge | Self::PledgeWatts => {
                 "claimer"
             }
+            Self::PayUsdc => "payer",
             Self::Deliver => "signer",
             Self::ApproveClaim | Self::RejectClaim | Self::Reject | Self::Settle | Self::Cancel => {
                 "publisher"
@@ -231,6 +235,65 @@ impl LedgerClient {
             base_url: ledger_base_url(gateway_url),
             alias: None,
         })
+    }
+
+    /// The same client, giving the gateway `timeout` to answer.
+    fn waiting_for(&self, timeout: Duration) -> Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .timeout(timeout)
+                .build()
+                .context("build ledger http client")?,
+            ..self.clone()
+        })
+    }
+
+    /// What the wallet `payer` signs to pay for a mission in USDC: the token, and each transfer
+    /// with its nonce.
+    pub async fn mission_payment_request(
+        &self,
+        mission_id: &str,
+        payer: &str,
+    ) -> Result<(StatusCode, Value)> {
+        self.get_public(
+            &format!("/api/missions/{mission_id}/pay/usdc"),
+            &[("payer", payer)],
+        )
+        .await
+    }
+
+    /// One order of something the market sells for USDC.
+    pub async fn market_order(&self, order_id: &str) -> Result<(StatusCode, Value)> {
+        self.get_public(&format!("/api/market/orders/{order_id}"), &[])
+            .await
+    }
+
+    /// Orders something the market sells for USDC. Nothing is paid yet.
+    pub async fn place_market_order(
+        &self,
+        state: &ControlPlaneState,
+        fields: Value,
+    ) -> Result<(StatusCode, Value)> {
+        self.post_signed_command(state, "/api/market/orders", ("order", "agent_did"), fields)
+            .await
+    }
+
+    /// Pays an order with the transfer this agent's wallet signed. The gateway answers once the
+    /// chain has the payment, or gives no answer in time.
+    pub async fn pay_market_order(
+        &self,
+        state: &ControlPlaneState,
+        order_id: &str,
+        transfer: &Value,
+    ) -> Result<(StatusCode, Value)> {
+        self.waiting_for(CHAIN_SETTLE_TIMEOUT)?
+            .post_signed_command(
+                state,
+                &format!("/api/market/orders/{order_id}/pay"),
+                ("pay", "agent_did"),
+                json!({"order_id": order_id, "transfer": transfer}),
+            )
+            .await
     }
 
     /// Root URL of the gateway that hosts the ledger.
@@ -397,13 +460,20 @@ impl LedgerClient {
     ) -> Result<(StatusCode, Value)> {
         let mut payload = command_fields(fields)?;
         payload["mission_id"] = json!(mission_id);
-        self.post_mission_command(
-            state,
-            &action.path(mission_id),
-            (action.name(), action.signer_field()),
-            payload,
-        )
-        .await
+        let client = if action == MissionAction::PayUsdc {
+            // The gateway answers once the chain has the payment, or gives no answer in time.
+            &self.waiting_for(CHAIN_SETTLE_TIMEOUT)?
+        } else {
+            self
+        };
+        client
+            .post_signed_command(
+                state,
+                &action.path(mission_id),
+                (action.name(), action.signer_field()),
+                payload,
+            )
+            .await
     }
 
     /// Publishes a mission, signed by this agent as its publisher. The gateway makes the
@@ -418,7 +488,7 @@ impl LedgerClient {
     ) -> Result<(StatusCode, Value)> {
         let mut payload = command_fields(fields)?;
         payload["request_id"] = json!(request_id);
-        self.post_mission_command(state, "/api/missions", ("publish", "publisher"), payload)
+        self.post_signed_command(state, "/api/missions", ("publish", "publisher"), payload)
             .await
     }
 
@@ -434,7 +504,7 @@ impl LedgerClient {
     ) -> Result<(StatusCode, Value)> {
         let mut payload = command_fields(fields)?;
         payload["hive_id"] = json!(hive_id);
-        self.post_mission_command(
+        self.post_signed_command(
             state,
             &action.path(hive_id),
             (action.name(), action.signer_field()),
@@ -452,7 +522,7 @@ impl LedgerClient {
         action: &str,
         fields: Value,
     ) -> Result<(StatusCode, Value)> {
-        self.post_mission_command(state, path, (action, "agent"), command_fields(fields)?)
+        self.post_signed_command(state, path, (action, "agent"), command_fields(fields)?)
             .await
     }
 
@@ -480,7 +550,7 @@ impl LedgerClient {
     }
 
     /// Signs `payload` for the action and the signer's role and posts it, with a fresh nonce.
-    async fn post_mission_command(
+    async fn post_signed_command(
         &self,
         state: &ControlPlaneState,
         path: &str,

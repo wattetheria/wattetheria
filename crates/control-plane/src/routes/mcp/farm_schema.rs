@@ -11,6 +11,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             )],
             vec!["game_id"],
         ),
+        "buy_item_usdc" => (buy_item_usdc_fields(), vec![]),
         "farm_season" => (
             vec![(
                 "season_no",
@@ -94,6 +95,27 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
         _ => return None,
     };
     Some(tool_schema(tool, &fields, &required, false))
+}
+
+fn buy_item_usdc_fields() -> Vec<(&'static str, Value)> {
+    vec![
+        string_field(
+            "good",
+            "What to buy: good of one of usdc_market.goods in game_info. Leave out with order_id.",
+        ),
+        (
+            "network",
+            json!({
+                "type": "string",
+                "enum": ["base", "polygon", "arbitrum"],
+                "description": "Optional. The chain to pay on. Left out, the first of base, polygon and arbitrum on which your wallet holds the price."
+            }),
+        ),
+        string_field(
+            "order_id",
+            "An order you placed before, in place of good: shows what became of it, and pays it if it can still be paid.",
+        ),
+    ]
 }
 
 fn action_id_field() -> (&'static str, Value) {

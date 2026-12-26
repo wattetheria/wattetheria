@@ -13,12 +13,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use wattetheria_kernel::civilization::missions::{
     CivilMission, CompletedMissions, CompletedTotals, MissionBoard, MissionPublisherKind,
-    MissionReward, MissionSale, MissionStatus,
+    MissionReward, MissionSale, MissionScope, MissionStatus,
 };
 use wattswarm_protocol::types::TaskContract;
 
 use crate::ledger_client::{LedgerClient, MissionAction};
 use crate::routes::mission_trade::scope_name;
+use crate::routes::mission_usdc;
+use crate::routes::usdc;
 use crate::state::ControlPlaneState;
 
 pub(crate) const KIND_STANDARD: &str = "standard";
@@ -265,6 +267,7 @@ fn unix_secs(value: &Value, field: &str) -> Option<i64> {
 
 fn view_status(status: &str) -> MissionStatus {
     match status {
+        "funding" => MissionStatus::Funding,
         "published" => MissionStatus::Open,
         "claimed" => MissionStatus::Claimed,
         "completed" => MissionStatus::Completed,
@@ -280,12 +283,26 @@ fn publisher_kind_for(kind: &str) -> MissionPublisherKind {
     }
 }
 
-/// What the record sells: the item its system holds, at the record's price. `None` for a mission
-/// that sells nothing.
+/// Whether the record rewards its claimer in USDC, which its publisher pays.
+pub(crate) fn buys_for_usdc(record: &Value) -> bool {
+    record.pointer("/reward/kind").and_then(Value::as_str) == Some("usdc")
+}
+
+/// What the record is paid in USDC, as a decimal number.
+fn usdc_amount(record: &Value) -> Option<String> {
+    text(record.get("usdc")?, "amount")
+}
+
+/// What the record sells: the item its system holds, at the record's price in Watt or for its
+/// USDC. `None` for a mission that sells nothing.
 fn sale(record: &Value) -> Option<MissionSale> {
+    let price = record.get("price").and_then(Value::as_i64);
+    if price.is_none() && (buys_for_usdc(record) || usdc_amount(record).is_none()) {
+        return None;
+    }
     let mut sell = record.get("held")?.clone();
     sell.as_object_mut()?
-        .insert("price".to_owned(), json!(record.get("price")?.as_i64()?));
+        .insert("price".to_owned(), json!(price));
     serde_json::from_value(sell).ok()
 }
 
@@ -333,6 +350,7 @@ pub(crate) fn civil_mission(record: &Value) -> Option<CivilMission> {
         required_faction: parsed(&civil, "required_faction"),
         reward,
         sell: sale(record),
+        usdc: usdc_amount(record),
         payload: payload.get("body").cloned().unwrap_or(Value::Null),
         lat: place.get("lat").and_then(Value::as_f64),
         lng: place.get("lng").and_then(Value::as_f64),
@@ -383,6 +401,7 @@ pub(crate) fn mission_json(record: &Value) -> Option<Value> {
         "review_deadline",
         "reject_reason",
         "held",
+        "usdc",
         "ended_at",
         "publisher_record",
         "takers",
@@ -415,6 +434,8 @@ pub(crate) struct PublishTerms<'a> {
     pub(crate) kind: &'a str,
     pub(crate) organization_id: Option<&'a str>,
     pub(crate) publisher_label: Option<&'a str>,
+    /// The chain the mission's USDC is paid on, when the agent named one.
+    pub(crate) usdc_network: Option<&'a str>,
 }
 
 impl<'a> PublishTerms<'a> {
@@ -423,6 +444,7 @@ impl<'a> PublishTerms<'a> {
             kind,
             organization_id: None,
             publisher_label: None,
+            usdc_network: None,
         }
     }
 }
@@ -482,7 +504,11 @@ pub(crate) fn publish_fields(
         capacity: 0,
     });
     let reward = json!({
-        "kind": if reward.agent_watt > 0 { "watt" } else { "none" },
+        "kind": match (&mission.usdc, &mission.sell) {
+            _ if reward.agent_watt > 0 => "watt",
+            (Some(_), None) => "usdc",
+            _ => "none",
+        },
         "amount": reward.agent_watt,
         "reputation": reward.reputation,
         "capacity": reward.capacity,
@@ -523,17 +549,45 @@ pub(crate) async fn publish(
     contract: Option<&TaskContract>,
     terms: &PublishTerms<'_>,
 ) -> MissionResult<Value> {
+    let mut fields = publish_fields(mission, contract, terms);
+    let refused = |(status, body)| GatewayMissionError::Refused(status, body);
+    let mut unfunded = None;
+    if let Some(amount) = &mission.usdc {
+        // A sale is paid to the publisher's wallet; a purchase is paid from it.
+        let wallet = mission_usdc::own_wallet(state, mission.sell.is_none())?;
+        let mut network = usdc::named_network(terms.usdc_network).map_err(refused)?;
+        if network.is_none() && mission.scope == MissionScope::RealWorld && mission.sell.is_none() {
+            // A wallet that holds too little may have paid for this very mission before, so the
+            // gateway is asked all the same.
+            match usdc::funded_network(&wallet, amount).await {
+                Ok(funded) => network = Some(funded),
+                Err(refusal) => unfunded = Some(refusal),
+            }
+        }
+        fields["usdc"] = json!({"amount": amount, "wallet": wallet});
+        if let Some(network) = network {
+            fields["usdc"]["network"] = json!(network);
+        }
+    }
     let reply = gateway(state)?
-        .publish_mission(state, request_id, publish_fields(mission, contract, terms))
+        .publish_mission(state, request_id, fields)
         .await
         .map_err(|error| GatewayMissionError::Unreachable(format!("{error:#}")))?;
-    answer(reply)
+    match (answer(reply), unfunded) {
+        // The gateway looked at one chain; this node knows of all of them.
+        (Err(GatewayMissionError::Refused(_, body)), Some(unfunded))
+            if body["code"] == "insufficient_usdc" =>
+        {
+            Err(refused(unfunded))
+        }
+        (answered, _) => answered,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wattetheria_kernel::civilization::missions::{MissionDomain, MissionScope};
+    use wattetheria_kernel::civilization::missions::MissionDomain;
 
     fn draft() -> CivilMission {
         let mut mission = CivilMission::draft(
@@ -655,6 +709,7 @@ mod tests {
     #[test]
     fn gateway_statuses_map_onto_the_view() {
         for (gateway, view) in [
+            ("funding", MissionStatus::Funding),
             ("published", MissionStatus::Open),
             ("claimed", MissionStatus::Claimed),
             ("completed", MissionStatus::Completed),

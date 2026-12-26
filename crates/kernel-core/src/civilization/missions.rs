@@ -36,6 +36,8 @@ pub enum MissionPublisherKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionStatus {
+    /// Published by this agent and not open yet: its USDC reward is still being paid in.
+    Funding,
     Open,
     Claimed,
     Completed,
@@ -52,7 +54,8 @@ pub struct MissionReward {
     pub capacity: i64,
 }
 
-/// What a mission sells: `units` of an item out of its publisher's bag, for `price` Watt in all.
+/// What a mission sells: `units` of an item out of its publisher's bag, for `price` Watt in all,
+/// or for the mission's `usdc`.
 /// Which kinds there are, and which of them are kept by grade, is the gateway's to say.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MissionSale {
@@ -61,7 +64,8 @@ pub struct MissionSale {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<i64>,
     pub units: i64,
-    pub price: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -83,6 +87,10 @@ pub struct CivilMission {
     /// The item the mission sells. Such a mission has no reward: its claimer pays the price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sell: Option<MissionSale>,
+    /// USDC the mission is paid in, as a decimal number: the price of what it sells, or the
+    /// reward of a mission that sells nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usdc: Option<String>,
     pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lat: Option<f64>,
@@ -172,6 +180,7 @@ impl CivilMission {
             required_faction,
             reward,
             sell: None,
+            usdc: None,
             payload,
             lat,
             lng,

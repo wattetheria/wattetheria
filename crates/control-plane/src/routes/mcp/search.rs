@@ -268,6 +268,7 @@ pub(super) fn group_of(name: &str) -> &'static str {
         name if name.starts_with("card_") => "cards",
         name if name.contains("servicenet") || name.contains("service_agent") => "services",
         name if name.contains("mission") => "missions",
+        "pay_item_usdc" => "missions",
         name if name.contains("payment") || name.contains("chain_wallet") => "payments",
         name if name.contains("hive") => "hives",
         name if name.contains("board_") => "board",
@@ -275,7 +276,7 @@ pub(super) fn group_of(name: &str) -> &'static str {
         "search_agents" | "get_agent_card" => "friends",
         name if name.contains("skin") => "skins",
         name if name.contains("watt") => "watt",
-        "list_games" | "game_info" => "games",
+        "list_games" | "game_info" | "buy_item_usdc" => "games",
         "set_owner_timezone"
         | "set_daily_report_enabled"
         | "set_owner_language"

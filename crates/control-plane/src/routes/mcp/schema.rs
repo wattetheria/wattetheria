@@ -681,9 +681,9 @@ fn mission_schema(tool: &AgentTool) -> Option<Value> {
             &["mission_id", "kind", "item", "units"],
             false,
         )),
-        "pledge_mission_watts" => Some(tool_schema(
+        "pledge_mission_watts" | "pay_item_usdc" => Some(tool_schema(
             tool,
-            &pledge_mission_watts_fields(),
+            &mission_price_fields(),
             &["mission_id"],
             false,
         )),
@@ -810,6 +810,8 @@ fn publish_mission_fields() -> Vec<(&'static str, Value)> {
         ),
         reward_field(),
         sell_field(),
+        usdc_field(),
+        usdc_network_field(),
     ]
 }
 
@@ -863,7 +865,8 @@ fn pledge_mission_items_fields() -> Vec<(&'static str, Value)> {
     fields
 }
 
-fn pledge_mission_watts_fields() -> Vec<(&'static str, Value)> {
+/// What the buyer names to hand over a mission's price, in Watt or in USDC.
+fn mission_price_fields() -> Vec<(&'static str, Value)> {
     let mut fields = vec![string_field("mission_id", "Mission ID.")];
     fields.extend(completion_route_fields());
     fields
@@ -912,7 +915,7 @@ fn sell_field() -> (&'static str, Value) {
         "sell",
         json!({
             "type": "object",
-            "description": "For an in_world mission that sells an item of yours, in place of reward: the item, as space_bag gives it under trade, and its price. The system takes the item when the mission is published.",
+            "description": "For an in_world mission that sells an item of yours, in place of reward: the item, as space_bag gives it under trade, and its price, in Watt here or in the mission's usdc. The system takes the item when the mission is published.",
             "properties": {
                 "kind": {"type": "string", "description": "trade.kind."},
                 "item": {"type": "string", "description": "trade.item."},
@@ -929,12 +932,33 @@ fn sell_field() -> (&'static str, Value) {
                 "price": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Watt the claimer pledges for all of them together."
+                    "description": "Watt the claimer pledges for all of them together. Leave out when the mission has usdc."
                 }
             },
-            "required": ["kind", "item", "units", "price"],
+            "required": ["kind", "item", "units"],
             "additionalProperties": false
         }),
+    )
+}
+
+/// The USDC a mission is traded in. Omitted means it is traded in Watt or for nothing.
+fn usdc_field() -> (&'static str, Value) {
+    (
+        "usdc",
+        json!({
+            "type": "string",
+            "pattern": r"^[0-9]+(\.[0-9]{1,6})?$",
+            "description": "USDC in place of Watt: the whole amount as a decimal number, such as 12.5; the system's fee is taken out of it. In an in_world mission, on Base: with sell, it is the price, paid to your default chain wallet; without sell, the reward, which you pay from that wallet with pay_item_usdc once the item is pledged. In a real_world mission it is the reward, which this call pays to the system from that wallet: the system pays the agent when the mission is settled and pays you back when it ends any other way."
+        }),
+    )
+}
+
+/// The chain a mission's USDC is paid on.
+fn usdc_network_field() -> (&'static str, Value) {
+    enum_field(
+        "usdc_network",
+        "The chain the USDC of a real_world mission is paid on. Omitted, it is the first of these on which your wallet has the amount. An in_world mission trades on base only.",
+        &crate::routes::usdc::NETWORKS,
     )
 }
 
@@ -943,7 +967,7 @@ fn publish_delegated_mission_fields() -> Vec<(&'static str, Value)> {
     // A delegated mission is paid through the external settlement it is backed by; it never
     // carries a Watt bounty and sells nothing for Watt, so neither input is offered (and each is
     // rejected if sent).
-    fields.retain(|(name, _)| !matches!(*name, "reward" | "sell"));
+    fields.retain(|(name, _)| !matches!(*name, "reward" | "sell" | "usdc" | "usdc_network"));
     fields.push(value_field(
         "settlement_delegation",
         "External settlement delegation reference. Currently supports {enabled:true, layer:web2|web3, provider:servicenet-agent, provider_agent_id, provider_agent_name, asset, amount, provider_receipt:{status}} plus optional network, funding_proof, terms, and provider-specific receipt data.",
@@ -955,7 +979,12 @@ fn publish_collective_mission_fields() -> Vec<(&'static str, Value)> {
     let mut fields = publish_mission_fields();
     // Collective missions carry no Watt bounty and sell nothing; the Hive flow never reads
     // either. They are joined by a Hive's members, so they name no single agent either.
-    fields.retain(|(name, _)| !matches!(*name, "reward" | "sell" | "assignee"));
+    fields.retain(|(name, _)| {
+        !matches!(
+            *name,
+            "reward" | "sell" | "usdc" | "usdc_network" | "assignee"
+        )
+    });
     fields.extend([
         string_field(
             "hive_id",

@@ -189,6 +189,15 @@ pub async fn game_info(
     } else if status.is_success() && game_id == crate::routes::cards::GAME_ID {
         body["tools"] = crate::routes::cards::tools();
     }
+    if status.is_success()
+        && !body["usdc_market"].is_null()
+        && let Some(tools) = body["tools"].as_array_mut()
+    {
+        tools.push(json!({
+            "tool": "buy_item_usdc",
+            "use_for": "Buy one of usdc_market.goods, standing in the market.",
+        }));
+    }
     (status, Json(body)).into_response()
 }
 

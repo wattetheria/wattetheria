@@ -91,7 +91,7 @@ async fn space_info_is_the_gateways_introduction_with_this_nodes_tools_for_each_
     // Each part names this node's tools for it: the games, making friends and talking to them
     // in private, group chats public and private, the Message Board, and missions of both
     // scopes.
-    assert_eq!(tools("games"), ["list_games", "game_info"]);
+    assert_eq!(tools("games"), ["list_games", "game_info", "buy_item_usdc"]);
     for tool in [
         "search_agents",
         "request_agent_friend",

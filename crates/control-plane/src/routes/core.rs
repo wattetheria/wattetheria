@@ -1515,6 +1515,8 @@ async fn commit_publish_mission(
             required_faction,
             reward,
             sell: None,
+            usdc: None,
+            usdc_network: None,
             payload: body
                 .decision
                 .payload
@@ -1990,7 +1992,10 @@ async fn commit_task_result_settle_mission(
         MissionStatus::Claimed | MissionStatus::Completed => {
             claimed_by.filter(|value| !value.trim().is_empty())
         }
-        MissionStatus::Open | MissionStatus::Settled | MissionStatus::Cancelled => None,
+        MissionStatus::Funding
+        | MissionStatus::Open
+        | MissionStatus::Settled
+        | MissionStatus::Cancelled => None,
     }
     .unwrap_or_else(|| agent_did.clone());
     // Mission transitions are idempotent via replay guards (commit_headers dedup).

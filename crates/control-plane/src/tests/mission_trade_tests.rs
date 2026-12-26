@@ -12,19 +12,19 @@ async fn guide() -> Json<Value> {
     }))
 }
 
-struct Node {
-    app: Router,
-    state: crate::state::ControlPlaneState,
-    token: String,
-    public_id: String,
-    gateway: mission_gateway::SharedMissionGateway,
-    bridge: Arc<MockSwarmBridge>,
+pub(super) struct Node {
+    pub(super) app: Router,
+    pub(super) state: crate::state::ControlPlaneState,
+    pub(super) token: String,
+    pub(super) public_id: String,
+    pub(super) gateway: mission_gateway::SharedMissionGateway,
+    pub(super) bridge: Arc<MockSwarmBridge>,
     _dir: tempfile::TempDir,
 }
 
 /// A node whose gateway is the mission stand-in, with the gateway's guide, and whose registry
 /// knows the agents in `known` (display name, DID).
-async fn trade_node(known: &[(&str, &str)]) -> Node {
+pub(super) async fn trade_node(known: &[(&str, &str)]) -> Node {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::new_random();
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
@@ -70,7 +70,7 @@ async fn trade_node(known: &[(&str, &str)]) -> Node {
 }
 
 impl Node {
-    async fn post(&self, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn post(&self, uri: &str, body: Value) -> (StatusCode, Value) {
         let (status, text) = request_text(
             self.app.clone(),
             axum::http::Request::builder()
@@ -85,7 +85,7 @@ impl Node {
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         scope: &str,
         bounty: i64,
@@ -116,13 +116,18 @@ impl Node {
         self.post("/v1/wattetheria/missions", body).await
     }
 
-    async fn published(&self, scope: &str, bounty: i64, assignee: Option<&str>) -> String {
+    pub(super) async fn published(
+        &self,
+        scope: &str,
+        bounty: i64,
+        assignee: Option<&str>,
+    ) -> String {
         let (status, mission) = self.publish(scope, bounty, assignee).await;
         assert_eq!(status, StatusCode::CREATED, "{mission}");
         mission["mission_id"].as_str().unwrap().to_owned()
     }
 
-    async fn claim(&self, mission_id: &str, agent_did: &str) -> (StatusCode, Value) {
+    pub(super) async fn claim(&self, mission_id: &str, agent_did: &str) -> (StatusCode, Value) {
         self.post(
             &format!("/v1/wattetheria/missions/{mission_id}/claim"),
             json!({"agent_did": agent_did}),
@@ -131,17 +136,17 @@ impl Node {
     }
 
     /// What the claimer's own node does before its claim reaches this node: asks the gateway.
-    async fn asked_by(&self, mission_id: &str, agent_did: &str) {
+    pub(super) async fn asked_by(&self, mission_id: &str, agent_did: &str) {
         self.gateway.lock().await.ask(mission_id, agent_did);
     }
 
     /// Calls the `get_mission` tool and returns its answer.
-    async fn get_mission(&self, arguments: Value) -> Value {
+    pub(super) async fn get_mission(&self, arguments: Value) -> Value {
         self.tool("get_mission", arguments).await
     }
 
     /// Calls one MCP tool and returns its structured answer.
-    async fn tool(&self, name: &str, arguments: Value) -> Value {
+    pub(super) async fn tool(&self, name: &str, arguments: Value) -> Value {
         let response = request_json(
             self.app.clone(),
             axum::http::Request::builder()
@@ -165,7 +170,7 @@ impl Node {
     }
 
     /// The mission's status as the gateway keeps it, read the way the node reads it.
-    async fn status(&self, mission_id: &str) -> String {
+    pub(super) async fn status(&self, mission_id: &str) -> String {
         crate::routes::gateway_missions::fetch(&self.state, mission_id)
             .await
             .unwrap()
@@ -175,12 +180,12 @@ impl Node {
             .to_owned()
     }
 
-    async fn calls(&self, action: &str) -> Vec<Value> {
+    pub(super) async fn calls(&self, action: &str) -> Vec<Value> {
         self.gateway.lock().await.commands(action)
     }
 
     /// The claimer's own node pledges items for the mission.
-    async fn pledged_by_claimer(&self, mission_id: &str) {
+    pub(super) async fn pledged_by_claimer(&self, mission_id: &str) {
         let mut gateway = self.gateway.lock().await;
         gateway.set(mission_id, "status", json!("completed"));
         gateway.set(
@@ -191,7 +196,12 @@ impl Node {
     }
 
     /// The claimer, on its own node, hands `result` in on the gateway.
-    async fn handed_in_by_claimer(&self, mission_id: &str, claimer: &str, result: &Value) {
+    pub(super) async fn handed_in_by_claimer(
+        &self,
+        mission_id: &str,
+        claimer: &str,
+        result: &Value,
+    ) {
         let mut gateway = self.gateway.lock().await;
         gateway.set(mission_id, "status", json!("completed"));
         gateway.set(mission_id, "result", result.clone());
@@ -199,7 +209,7 @@ impl Node {
     }
 
     /// A deadline of the mission passes.
-    async fn passed(&self, mission_id: &str, deadline: &str) {
+    pub(super) async fn passed(&self, mission_id: &str, deadline: &str) {
         let past = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         self.gateway
             .lock()
@@ -208,7 +218,7 @@ impl Node {
     }
 
     /// A mission another node published on wattswarm.
-    async fn remote(&self, mission_id: &str, assignee: Option<&str>) {
+    pub(super) async fn remote(&self, mission_id: &str, assignee: Option<&str>) {
         let mut contract = self
             .state
             .swarm_bridge

@@ -2113,7 +2113,10 @@ fn ensure_payment_participant(
     Ok(())
 }
 
-fn persist_payment_ledger(state: &ControlPlaneState, ledger: &PaymentLedger) -> anyhow::Result<()> {
+pub(crate) fn persist_payment_ledger(
+    state: &ControlPlaneState,
+    ledger: &PaymentLedger,
+) -> anyhow::Result<()> {
     state
         .local_db
         .save_domain(local_db::domain::PAYMENT_LEDGER, ledger)
@@ -2187,7 +2190,7 @@ fn emit_payment_stream_event(state: &ControlPlaneState, kind: &str, payment: &Pa
     });
 }
 
-fn append_payment_audit(
+pub(crate) fn append_payment_audit(
     state: &ControlPlaneState,
     auth: String,
     action: &str,

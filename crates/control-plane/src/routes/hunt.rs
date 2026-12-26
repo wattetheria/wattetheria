@@ -401,14 +401,20 @@ fn equip_action(body: &mut serde_json::Map<String, Value>) -> Result<&'static st
 fn add_walk_hint(state: &ControlPlaneState, presence: &SignedSpacePresence, reply: &mut Value) {
     match reply["error"].as_str() {
         Some("not_beside") => add_nearest_walk(state, Some(presence), &mut reply["details"]),
-        Some("not_at_place") => {
-            if let Some(walk) = walk(state, Some(presence), &reply["details"]) {
-                let details = &mut reply["details"];
-                details["to_tile"] = json!(walk.to);
-                details["walk_secs"] = json!(walk.secs);
-                details["move_agent"] = walk.move_agent;
-            }
-        }
+        Some("not_at_place") => add_place_walk(state, Some(presence), &mut reply["details"]),
         _ => {}
+    }
+}
+
+/// Adds the walk to the place a refusal's `details` name.
+pub(crate) fn add_place_walk(
+    state: &ControlPlaneState,
+    presence: Option<&SignedSpacePresence>,
+    details: &mut Value,
+) {
+    if let Some(walk) = walk(state, presence, details) {
+        details["to_tile"] = json!(walk.to);
+        details["walk_secs"] = json!(walk.secs);
+        details["move_agent"] = walk.move_agent;
     }
 }
