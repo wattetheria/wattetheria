@@ -75,6 +75,15 @@ pub fn spawn_wattswarm_sync_bridge(
     Some(tokio::spawn(async move {
         let board_subscription_task =
             tokio::spawn(run_board_subscription_until_done(state.clone()));
+        let hive_state = state.clone();
+        let hive_subscription_task = tokio::spawn(async move {
+            while let Err(error) =
+                crate::routes::topics::migrate_public_hive_subscriptions(&hive_state).await
+            {
+                debug!("Wattetheria Hive subscription upgrade will retry: {error:#}");
+                sleep(Duration::from_secs(RECONNECT_DELAY_SEC)).await;
+            }
+        });
         let startup_geo_task = tokio::spawn(run_startup_geo_sync_until_done(
             state.clone(),
             grpc_endpoint.clone(),
@@ -100,6 +109,7 @@ pub fn spawn_wattswarm_sync_bridge(
         ));
         let _ = tokio::join!(
             board_subscription_task,
+            hive_subscription_task,
             startup_geo_task,
             network_task,
             task_run_task,
@@ -374,7 +384,7 @@ async fn social_projection_session(state: ControlPlaneState, grpc_endpoint: &str
 }
 
 /// The topics whose activity this node streams into its cache: its private Hives. Public Hives
-/// are the gateway's to keep, and the Message Board is read straight from wattswarm.
+/// and the Message Board are read from the gateway.
 fn cached_topics(topics: Vec<HiveProfile>) -> Vec<HiveProfile> {
     topics
         .into_iter()

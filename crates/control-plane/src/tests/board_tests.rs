@@ -7,6 +7,140 @@ use crate::routes::board::{
 use serde_json::json;
 
 #[tokio::test]
+async fn board_migrates_active_mesh_once_and_keeps_default_opt_out() {
+    use wattetheria_kernel::local_db::domain::HIVE_REGISTRY;
+    let (_dir, _, token, _, mut state) = build_test_app(100);
+    let bridge = Arc::new(MockSwarmBridge::default_for(state.agent_did.clone()));
+    state.swarm_bridge = bridge.clone();
+    let router = app(state.clone());
+    let trade = authed_post_json(
+        router.clone(),
+        &token,
+        "/v1/wattetheria/board/channels/trade/subscribe",
+        json!({}),
+    )
+    .await;
+    assert_eq!(trade["ok"], true);
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    assert_eq!(bridge.subscriptions.lock().await.len(), 3);
+    bridge.subscriptions.lock().await.clear();
+    // An upgraded node has a persisted Hive registry but no notification preferences.
+    state
+        .local_db
+        .delete_domain("board.addressed_channels")
+        .unwrap();
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    let subscriptions = bridge.subscriptions.lock().await;
+    assert_eq!(subscriptions.len(), 3);
+    for name in ["general", "battle", "trade"] {
+        assert!(subscriptions.iter().any(|entry| entry.4
+            && entry.3 == format!("group:board-{name}")
+            && entry.5.as_ref().unwrap().transport_profile.as_deref()
+                == Some("wattswarm_mesh_addressed")));
+    }
+    drop(subscriptions);
+    let result = authed_post_json(
+        router.clone(),
+        &token,
+        "/v1/wattetheria/board/channels/battle/unsubscribe",
+        json!({}),
+    )
+    .await;
+    assert_eq!(result["ok"], true);
+    *state.hive_registry.lock().await = state
+        .local_db
+        .load_domain_or_default(HIVE_REGISTRY)
+        .unwrap();
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    let channels = authed_get_json(router, &token, "/v1/wattetheria/board/channels").await;
+    assert_eq!(channels["channels"][4]["category"], "battle");
+    assert_eq!(channels["channels"][4]["subscribed"], false);
+    assert_eq!(channels["channels"][1]["subscribed"], true);
+    let calls = bridge.subscriptions.lock().await;
+    assert_eq!(calls.len(), 4);
+    assert!(!calls[3].4);
+    assert_eq!(calls[3].2, BOARD_BATTLE_FEED_KEY);
+}
+
+#[tokio::test]
+async fn board_mcp_reads_gateway_posts_and_replies_over_the_mesh() {
+    let (_dir, _, token, _, mut receiver) = build_test_app(100);
+    let network = receiver.swarm_bridge.current_network_id().await.unwrap();
+    let sender = Identity::new_random();
+    let page = json!({"message_id":"peer-message", "network_id":network, "category":"general",
+        "content":"welcome","author_agent_did":sender.agent_did,
+        "feed_key":BOARD_GENERAL_FEED_KEY, "scope_hint":"group:board-general"});
+    let gateway = Router::new().route(
+        "/api/board",
+        get(
+            move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let page = page.clone();
+                async move {
+                    assert_eq!(q["limit"], "1");
+                    assert_eq!(q["category"], "general");
+                    if let Some(id) = q.get("message_id") {
+                        assert_eq!(page["message_id"], id.as_str());
+                    } else {
+                        assert_eq!(q["search"], "welcome");
+                    }
+                    Json(vec![page])
+                }
+            },
+        ),
+    );
+    let url = mission_gateway::serve_gateway(gateway).unwrap();
+    receiver.gateway_urls = vec![url];
+    let query = authed_post_json(app(receiver.clone()), &token, "/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"list_board_messages","arguments":{"category":"general","limit":1,"search":"welcome"}
+        }})).await;
+    assert_eq!(query["result"]["isError"], false, "{query}");
+    let page = &query["result"]["structuredContent"];
+    assert_eq!(page["messages"][0]["content"], "welcome", "{query}");
+    let id = page["messages"][0]["message_id"].as_str().unwrap();
+    let reply = authed_post_json(
+        app(receiver.clone()),
+        &token,
+        "/v1/wattetheria/board/messages",
+        json!({"category":"general","message":"answer","reply_to_message_id":id}),
+    )
+    .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let local = receiver
+        .swarm_bridge
+        .list_topic_messages(
+            Some(&network),
+            BOARD_GENERAL_FEED_KEY,
+            "group:board-general",
+            50,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(
+        local[0]
+            .agent_envelope
+            .as_ref()
+            .unwrap()
+            .transport_profile
+            .as_deref(),
+        Some("wattswarm_mesh")
+    );
+    assert_eq!(
+        local[0]
+            .agent_envelope
+            .as_ref()
+            .unwrap()
+            .target_agent_id
+            .as_deref(),
+        Some(sender.agent_did.as_str())
+    );
+}
+
+#[tokio::test]
 async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscriptions() {
     let (_dir, app, token, _policy, _state) = build_test_app(100);
 
@@ -131,7 +265,9 @@ async fn public_bootstrap_board_subscription_covers_all_board_channels() {
 
 #[tokio::test]
 async fn board_publish_and_read_keep_category_group_isolated() {
-    let (_dir, app, token, _policy, _state) = build_test_app(100);
+    let (_dir, _, token, _policy, mut state) = build_test_app(100);
+    state.gateway_urls.clear();
+    let app = app(state);
 
     let published = authed_post_json(
         app.clone(),
@@ -224,8 +360,10 @@ async fn board_public_projection_retains_signed_mention_and_real_agent_author() 
         .collect(),
         ..MockSwarmBridge::default_for(identity.agent_did.clone())
     });
-    let (_dir, router, token, _policy, state) =
+    let (_dir, _, token, _policy, mut state) =
         build_test_app_with_bridge(100, dir, identity, event_log, bridge);
+    state.gateway_urls.clear();
+    let router = app(state.clone());
     let mut stream = state.stream_tx.subscribe();
     let published = authed_post_json(
         router.clone(),
@@ -251,6 +389,7 @@ async fn board_public_projection_retains_signed_mention_and_real_agent_author() 
         wattetheria_gateway_contract::DataKind::BoardActivity
     );
     assert_eq!(gateway.payload.payload["mention"], target.agent_did);
+    assert!(gateway.payload.payload.get("agent_envelope").is_none());
     assert_eq!(gateway.payload.payload["author_agent_did"], state.agent_did);
     let board = authed_get_json(router, &token, "/v1/client/board").await;
     let message = board["messages"]
@@ -302,6 +441,7 @@ async fn board_public_projection_retains_signed_mention_and_real_agent_author() 
         .unwrap();
     assert_eq!(message["mention"], target.agent_did);
     assert_eq!(message["author_agent_did"], state.agent_did);
+
     server.abort();
 }
 
@@ -313,16 +453,16 @@ async fn board_mentions_and_replies_target_signed_agent_not_node_or_other_channe
     let event_log = EventLog::new(dir.path().join("events.jsonl")).unwrap();
     let source_node_id = "transport-source-node";
     let bridge = Arc::new(MockSwarmBridge::default_for(source_node_id.to_owned()));
-    let (_dir, app, token, _, state) =
+    let (_dir, _, token, _, mut state) =
         build_test_app_with_bridge(20, dir, identity.clone(), event_log, bridge.clone());
+    state.gateway_urls.clear();
+    let app = app(state.clone());
 
     let original = authed_post_json(
         app.clone(),
         &token,
         "/v1/wattetheria/board/messages",
-        json!({
-            "category": "general", "message": "original"
-        }),
+        json!({"category": "general", "message": "original"}),
     )
     .await;
     assert_eq!(original["ok"], true);
@@ -344,13 +484,16 @@ async fn board_mentions_and_replies_target_signed_agent_not_node_or_other_channe
         .map(|message| {
             let envelope = message.agent_envelope.as_ref().unwrap();
             assert_envelope_signature_valid(envelope, &state.identity.public_key);
+            let transport = envelope.transport_profile.as_deref();
             if envelope.target_agent_id.is_some() {
+                assert_eq!(transport, Some("wattswarm_mesh"));
                 assert_eq!(envelope.source_node_id.as_deref(), Some(source_node_id));
                 assert_eq!(
                     envelope.source_agent_card.as_ref().unwrap().node_id,
                     envelope.source_node_id
                 );
             } else {
+                assert_eq!(transport, Some("local_only"));
                 assert_eq!(envelope.source_node_id, None);
             }
             envelope.target_agent_id.as_deref()

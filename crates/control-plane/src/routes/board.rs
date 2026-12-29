@@ -13,10 +13,11 @@ use wattetheria_kernel::swarm_bridge::SwarmTopicMessageView;
 use wattswarm_protocol::types::ScopeHint;
 
 use crate::auth::{authorize, internal_error};
+use crate::ledger_client::LedgerClient;
 use crate::routes::identity::{IdentityContextView, resolve_identity_context};
 use crate::routes::topics::{context_agent_did, context_agent_display_name};
 use crate::social_host::{
-    SignedAgentEnvelopeArgs, build_signed_agent_envelope_for_nodes, public_agent_id,
+    SignedAgentEnvelopeArgs, build_signed_agent_envelope_with_protocol, public_agent_id,
 };
 use crate::state::ControlPlaneState;
 
@@ -47,8 +48,7 @@ struct BoardChannelDefinition {
     feed_key: &'static str,
     group: &'static str,
     display_name: &'static str,
-    /// Every node subscribes to it on its own: when it starts and whenever it lists the
-    /// channels.
+    /// Initial notification preference, never an override of a user's unsubscribe.
     default_subscribed: bool,
 }
 
@@ -363,8 +363,19 @@ fn board_envelope(
     route: BoardEnvelopeRoute<'_>,
     payload: &Value,
 ) -> anyhow::Result<wattetheria_kernel::swarm_bridge::SwarmAgentEnvelope> {
-    build_signed_agent_envelope_for_nodes(
+    let transport = if route.capability == "board.channel.subscribe"
+        && board_category_for_route(route.feed_key, route.scope_hint).is_some()
+    {
+        "wattswarm_mesh_addressed"
+    } else if route.capability == "board.message.publish" && route.target_agent_id.is_none() {
+        "local_only"
+    } else {
+        "wattswarm_mesh"
+    };
+    build_signed_agent_envelope_with_protocol(
         state,
+        "google_a2a",
+        transport,
         SignedAgentEnvelopeArgs {
             source_agent_id: context_agent_did(state, context),
             source_public_id: context_public_id(context),
@@ -397,6 +408,10 @@ fn created_by_public_id(context: &IdentityContextView) -> String {
         .unwrap_or_else(|| context.public_memory_owner.controller.clone())
 }
 
+// A managed channel has already switched to addressed history, or was explicitly left.
+const MANAGED_CHANNELS: &str = "board.addressed_channels";
+type ManagedChannels = std::collections::BTreeSet<String>;
+
 async fn persist_board_subscription(
     state: &ControlPlaneState,
     context: &IdentityContextView,
@@ -428,6 +443,12 @@ async fn persist_board_subscription(
         registry.remove_hive(&topic_id);
     }
     state.local_db.save_domain(HIVE_REGISTRY, &*registry)?;
+    if board_category_for_route(feed_key, scope_hint).is_some() {
+        let mut managed: ManagedChannels =
+            state.local_db.load_domain_or_default(MANAGED_CHANNELS)?;
+        managed.insert(topic_id);
+        state.local_db.save_domain(MANAGED_CHANNELS, &managed)?;
+    }
     Ok(())
 }
 
@@ -504,11 +525,19 @@ async fn ensure_board_subscription(
     scope_hint: &str,
     display_name: &str,
 ) -> anyhow::Result<()> {
+    if board_category_for_route(feed_key, scope_hint).is_some()
+        && state
+            .local_db
+            .load_domain_or_default::<ManagedChannels>(MANAGED_CHANNELS)?
+            .contains(&topic_id_for(Some(network_id), feed_key, scope_hint))
+    {
+        return Ok(());
+    }
     let already_subscribed = {
         let registry = state.hive_registry.lock().await;
         local_board_subscription(&registry, network_id, feed_key, scope_hint)
     };
-    if !already_subscribed {
+    if !already_subscribed || board_category_for_route(feed_key, scope_hint).is_some() {
         set_board_subscription(
             state,
             context,
@@ -553,10 +582,19 @@ pub(crate) async fn ensure_startup_board_subscriptions(
     let network_id = resolve_network_id(state, None).await?;
     ensure_default_board_subscriptions(state, &context, &network_id).await?;
 
-    if state.swarm_bridge.public_bootstrap().await? {
-        for channel in BOARD_CHANNELS
-            .iter()
-            .filter(|channel| !channel.default_subscribed)
+    let bootstrap = state.swarm_bridge.public_bootstrap().await?;
+    for channel in BOARD_CHANNELS
+        .iter()
+        .filter(|channel| !channel.default_subscribed)
+    {
+        let scope = format!("group:{}", channel.group);
+        if bootstrap
+            || local_board_subscription(
+                &*state.hive_registry.lock().await,
+                &network_id,
+                channel.feed_key,
+                &scope,
+            )
         {
             ensure_board_subscription(
                 state,
@@ -568,6 +606,8 @@ pub(crate) async fn ensure_startup_board_subscriptions(
             )
             .await?;
         }
+    }
+    if bootstrap {
         let (feed_key, scope_hint) = services_board_route();
         ensure_board_subscription(
             state,
@@ -631,6 +671,51 @@ pub(crate) async fn list_board_channels(
     Json(json!({"network_id": network_id, "channels": channels})).into_response()
 }
 
+async fn gateway_rows(
+    client: &LedgerClient,
+    network_id: &str,
+    filters: &[(&str, &str)],
+) -> anyhow::Result<Vec<Value>> {
+    let mut query = vec![("source", "network"), ("network_id", network_id)];
+    query.extend_from_slice(filters);
+    let (status, body) = client.get_public("/api/board", &query).await?;
+    anyhow::ensure!(status.is_success(), "gateway board query failed: {status}");
+    let Value::Array(rows) = body else {
+        anyhow::bail!("expected a gateway board page")
+    };
+    Ok(rows)
+}
+
+async fn gateway_channel_page(
+    client: &LedgerClient,
+    network_id: &str,
+    category: &str,
+    limit: usize,
+    search: Option<&str>,
+    cursor: &BoardPageCursor,
+) -> anyhow::Result<(Vec<Value>, Value)> {
+    let size = limit.to_string();
+    let mut filters = vec![("category", category), ("limit", &size)];
+    if let Some(search) = search {
+        filters.push(("search", search));
+    }
+    let before;
+    if let Some(time) = cursor.before_created_at {
+        before = format!(
+            "{time}:{}",
+            cursor.before_message_id.as_deref().unwrap_or_default()
+        );
+        filters.push(("before", &before));
+    }
+    let rows = gateway_rows(client, network_id, &filters).await?;
+    let next = json!({
+        "before_created_at": rows.last().map(|row| &row["created_at"]),
+        "before_message_id": rows.last().map(|row| &row["message_id"]),
+        "has_more": rows.len() == limit,
+    });
+    Ok((rows, next))
+}
+
 pub(crate) async fn list_board_messages(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -649,6 +734,35 @@ pub(crate) async fn list_board_messages(
     let scope_hint = format!("group:{}", category.group);
     let feed_key = category.feed_key;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    if let Some(url) = state.gateway_urls.first() {
+        let client = match LedgerClient::new(url) {
+            Ok(client) => client,
+            Err(error) => return internal_error(&error),
+        };
+        let cursor = BoardPageCursor {
+            before_created_at: query.before_created_at,
+            before_message_id: query.before_message_id,
+            has_more: None,
+        };
+        return match gateway_channel_page(
+            &client,
+            &network_id,
+            category.category,
+            limit,
+            query.search.as_deref(),
+            &cursor,
+        )
+        .await
+        {
+            Ok((messages, next)) => Json(json!({
+                "network_id": network_id, "category": category.category,
+                "channel": category.group, "feed_key": feed_key, "scope_hint": scope_hint,
+                "cursor": next, "messages": messages,
+            }))
+            .into_response(),
+            Err(error) => internal_error(&error),
+        };
+    }
     let messages = match state
         .swarm_bridge
         .list_topic_messages(

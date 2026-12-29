@@ -360,6 +360,7 @@ async fn post_collective_mission_to_hive(
             content: hive_message.clone(),
             reply_to_message_id: None,
         },
+        crate::routes::topics::HivePostSource::CollectiveNotice,
     )
     .await;
     let (hive_status, hive_post) = response_json(hive_response).await?;
@@ -540,6 +541,7 @@ async fn publish_finalized_collective_mission_result(
             content: hive_message.clone(),
             reply_to_message_id: None,
         },
+        crate::routes::topics::HivePostSource::CollectiveNotice,
     )
     .await;
     let (hive_status, hive_post) = response_json(hive_response).await.map_err(|error| {

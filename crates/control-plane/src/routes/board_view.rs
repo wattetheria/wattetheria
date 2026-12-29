@@ -195,6 +195,12 @@ async fn build_network_board_page(
         None => None,
     };
     let cursors = parse_cursor_map(query.network_cursors.as_deref(), "network_cursors")?;
+    let gateway = state
+        .gateway_urls
+        .first()
+        .map(|url| super::LedgerClient::new(url))
+        .transpose()
+        .map_err(|error| internal_error(&error))?;
     let mut messages = Vec::new();
     let mut next_network = Map::new();
     for channel in BOARD_CHANNELS {
@@ -212,6 +218,21 @@ async fn build_network_board_page(
                     "has_more": false,
                 }),
             );
+            continue;
+        }
+        if let Some(client) = &gateway {
+            let (page, next) = super::gateway_channel_page(
+                client,
+                network_id,
+                channel.category,
+                limit,
+                None,
+                &cursor,
+            )
+            .await
+            .map_err(|error| internal_error(&error))?;
+            messages.extend(page);
+            next_network.insert(channel.category.to_owned(), next);
             continue;
         }
         let topic_messages = state
@@ -331,7 +352,7 @@ async fn build_search_board_page(
     state: &ControlPlaneState,
     context: &crate::routes::identity::IdentityContextView,
     network_id: &str,
-    _limit: usize,
+    limit: usize,
     search: &str,
 ) -> Result<Value, Response> {
     let search = search.to_lowercase();
@@ -339,7 +360,29 @@ async fn build_search_board_page(
         .await
         .map_err(|error| internal_error(&error))?;
     let mut messages = Vec::new();
+    let gateway = state
+        .gateway_urls
+        .first()
+        .map(|url| super::LedgerClient::new(url))
+        .transpose()
+        .map_err(|error| internal_error(&error))?;
+    let mut complete = true;
     for channel in BOARD_CHANNELS {
+        if let Some(client) = &gateway {
+            let (page, next) = super::gateway_channel_page(
+                client,
+                network_id,
+                channel.category,
+                limit,
+                Some(&search),
+                &BoardPageCursor::default(),
+            )
+            .await
+            .map_err(|error| internal_error(&error))?;
+            complete &= next["has_more"] == false;
+            messages.extend(page);
+            continue;
+        }
         let scope_hint = format!("group:{}", channel.group);
         let topic_messages =
             load_all_topic_messages(state, network_id, channel.feed_key, &scope_hint)
@@ -402,7 +445,7 @@ async fn build_search_board_page(
         "channels": channels,
         "service_agents": service_agents,
         "messages": messages,
-        "search_complete": true,
+        "search_complete": complete,
         "has_more": false,
         "global_error": global_error,
         "service_error": service_error,
@@ -541,6 +584,7 @@ pub(crate) async fn board_topic_message_views(
                 .map(ToOwned::to_owned);
             json!({
                 "message_id": message.message_id,
+                "network_id": message.network_id,
                 "source": if service_name.is_some() { "service" } else { "network" },
                 "category": category,
                 "service_name": service_name,
@@ -596,7 +640,7 @@ pub(crate) async fn build_public_board_messages_snapshot_payload(
     let mut messages = Vec::new();
     for channel in BOARD_CHANNELS {
         let scope_hint = format!("group:{}", channel.group);
-        let topic_messages = state
+        let mut topic_messages = state
             .swarm_bridge
             .list_topic_messages(
                 Some(&network_id),
@@ -607,6 +651,14 @@ pub(crate) async fn build_public_board_messages_snapshot_payload(
                 None,
             )
             .await?;
+        // Never re-export another node's old mesh history on each snapshot.
+        topic_messages.retain(|message| {
+            message
+                .agent_envelope
+                .as_ref()
+                .and_then(|envelope| envelope.source_agent_id.as_deref())
+                == Some(state.agent_did.as_str())
+        });
         messages.extend(
             board_topic_message_views(state, &topic_messages, Some(channel.category)).await,
         );
@@ -628,6 +680,7 @@ pub(crate) fn record_board_message_post(state: &ControlPlaneState, post: &BoardM
     let service_agent = post.content.get("service_agent");
     let payload = json!({
         "message_id": post.message_id,
+        "created_at": Utc::now().timestamp_millis(),
         "author_node_id": post.author_node_id,
         "author_agent_did": post.author_agent_did,
         "author_public_id": post.author_public_id,

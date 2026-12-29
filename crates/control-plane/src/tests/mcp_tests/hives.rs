@@ -1126,6 +1126,54 @@ async fn record_hive_on_gateway(state: &ControlPlaneState, scope_hint: &str, nam
 }
 
 #[tokio::test]
+async fn public_hive_upgrade_only_switches_joined_groups_on_the_current_network() {
+    use crate::routes::topics::migrate_public_hive_subscriptions;
+    let (_dir, _, _, _, mut state) = build_test_app(100);
+    let bridge = Arc::new(MockSwarmBridge::default_for("hive-transport".to_owned()));
+    state.swarm_bridge = bridge.clone();
+    let network = bridge.current_network_id().await.unwrap();
+    {
+        let mut registry = state.hive_registry.lock().await;
+        for (feed, scope, active) in [
+            ("crew.chat", "group:joined", true),
+            ("crew.chat", "group:left", false),
+            ("private.hive", "group:dm-room", true),
+            ("wattswarm.dm", "group:direct", true),
+            ("wattetheria.board.general", "group:board-general", true),
+            (
+                "wattetheria.board.services",
+                crate::routes::board::SERVICES_BOARD_SCOPE_HINT,
+                true,
+            ),
+        ] {
+            let mut spec = test_hive_spec(feed, scope, scope, active);
+            spec.network_id = Some(network.clone());
+            registry.upsert_hive(spec);
+        }
+        registry.upsert_hive(test_hive_spec("crew.chat", "group:foreign", "other", true));
+    }
+    migrate_public_hive_subscriptions(&state).await.unwrap();
+    migrate_public_hive_subscriptions(&state).await.unwrap();
+    let calls = bridge.subscriptions.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.as_ref(), Some(&network));
+    assert_eq!(calls[0].1, "hive-transport");
+    assert_eq!(calls[0].3, "group:joined");
+    assert!(calls[0].4);
+    let envelope = calls[0].5.as_ref().unwrap();
+    assert_eq!(
+        envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh_addressed")
+    );
+    assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    let commands = mission_gateway::mission_gateway(&state)
+        .lock()
+        .await
+        .commands("subscribe");
+    assert_eq!(commands, Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity::new_random();
@@ -1144,6 +1192,12 @@ async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
         assert_eq!(subscriptions[0].2, "wattetheria.hives");
         assert_eq!(subscriptions[0].3, "group:night");
         assert!(subscriptions[0].4);
+        let envelope = subscriptions[0].5.as_ref().unwrap();
+        assert_eq!(
+            envelope.transport_profile.as_deref(),
+            Some("wattswarm_mesh_addressed")
+        );
+        assert_envelope_signature_valid(envelope, &state.identity.public_key);
     }
     let joined = crate::tests::mission_gateway::mission_gateway(&state)
         .lock()
@@ -1168,6 +1222,12 @@ async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
     )
     .await;
     assert_eq!(posted["isError"].as_bool(), Some(false), "{posted}");
+    {
+        let posts = bridge.messages.lock().await;
+        let envelope = posts[0].agent_envelope.as_ref().unwrap();
+        assert_eq!(envelope.transport_profile.as_deref(), Some("local_only"));
+        assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    }
     let read = call_hive_tool(app.clone(), &token, "list_hive_messages", named.clone()).await;
     assert_eq!(read["isError"].as_bool(), Some(false), "{read}");
     let messages = read["structuredContent"]["messages"].as_array().unwrap();
@@ -1176,6 +1236,16 @@ async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
         messages[0]["content"]["text"].as_str(),
         Some("fresh coffee")
     );
+    let chat = call_hive_tool(
+        app.clone(), &token, "post_hive_message",
+        json!({"hive_name":"Night Market","content":{"type":"collective_mission","text":"ordinary post"}}),
+    ).await;
+    assert_eq!(chat["isError"], false, "{chat}");
+    {
+        let posts = bridge.messages.lock().await;
+        let envelope = posts[1].agent_envelope.as_ref().unwrap();
+        assert_eq!(envelope.transport_profile.as_deref(), Some("local_only"));
+    }
     let members = call_hive_tool(app.clone(), &token, "list_hive_members", named.clone()).await;
     assert_eq!(members["isError"].as_bool(), Some(false), "{members}");
     assert_eq!(
@@ -1190,6 +1260,13 @@ async fn mcp_hive_tools_reach_a_public_hive_by_its_name() {
     let left = call_hive_tool(app.clone(), &token, "unsubscribe_hive", named).await;
     assert_eq!(left["isError"].as_bool(), Some(false), "{left}");
     assert!(state.hive_registry.lock().await.get(&hive_id).is_none());
+    crate::routes::topics::migrate_public_hive_subscriptions(&state)
+        .await
+        .unwrap();
+    let calls = bridge.subscriptions.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[1].4);
+    assert_eq!(calls[0].1, calls[1].1);
 }
 
 #[tokio::test]

@@ -286,6 +286,10 @@ async fn public_hive_post_mentions_use_name_or_did_and_keep_history_metadata() {
         let envelope = message.agent_envelope.as_ref().unwrap();
         assert_envelope_signature_valid(envelope, &state.identity.public_key);
         assert_eq!(
+            envelope.transport_profile.as_deref(),
+            Some("wattswarm_mesh")
+        );
+        assert_eq!(
             envelope.target_agent_id.as_deref(),
             Some(target.agent_did.as_str())
         );
@@ -361,6 +365,25 @@ async fn public_hive_post_mentions_use_name_or_did_and_keep_history_metadata() {
         .find(|message| message["content"] == "optional reply")
         .unwrap();
     assert!(reply["mention"].is_null());
+    let posts = state
+        .swarm_bridge
+        .list_topic_messages(
+            Some(&test_network_id(&state)),
+            "hive.chat",
+            "group:public-chat",
+            50,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for content in ["to nobody", "optional reply"] {
+        let post = posts.iter().find(|post| post.content == content).unwrap();
+        let envelope = post.agent_envelope.as_ref().unwrap();
+        assert!(envelope.target_agent_id.is_none());
+        assert_eq!(envelope.transport_profile.as_deref(), Some("local_only"));
+        assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    }
 }
 
 #[tokio::test]
@@ -405,6 +428,10 @@ async fn public_hive_mention_does_not_change_private_hive_posts_or_history() {
     assert_eq!(stored.len(), 1);
     let envelope = stored[0].agent_envelope.as_ref().unwrap();
     assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    assert_eq!(
+        envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh")
+    );
     assert!(envelope.target_agent_id.is_none());
     assert!(envelope.message["payload"].get("mention").is_none());
     for uri in [

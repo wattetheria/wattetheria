@@ -242,6 +242,29 @@ async fn mcp_publish_collective_mission_creates_joining_link_without_submitting_
     let response = mcp_request(app.clone(), &token, collective_mission_request(&hive_id)).await;
     let (mission_id, run_id) =
         assert_collective_publish_result(&response, local_public_id, &hive_id);
+    let hive = state.hive_registry.lock().await.get(&hive_id).unwrap();
+    let posts = state
+        .swarm_bridge
+        .list_topic_messages(
+            hive.network_id.as_deref(),
+            &hive.feed_key,
+            &hive.scope_hint,
+            10,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let notice = posts
+        .iter()
+        .find(|post| post.content["type"] == "collective_mission")
+        .unwrap();
+    let envelope = notice.agent_envelope.as_ref().unwrap();
+    assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    assert_eq!(
+        envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh_broadcast")
+    );
 
     let persisted: Value = state
         .local_db
@@ -592,7 +615,7 @@ async fn mcp_publish_collective_mission_defaults_to_joining_without_kickoff() {
 
 #[tokio::test]
 async fn mcp_publish_collective_mission_omits_contact_material_for_private_hive() {
-    let (_dir, app, token, _policy, _state) = build_test_app(101);
+    let (_dir, app, token, _policy, state) = build_test_app(101);
     let self_json = authed_get_json(app.clone(), &token, "/v1/client/self").await;
     let local_public_id = self_json["id"].as_str().unwrap();
     let hive_id = create_private_collective_hive(app.clone(), &token).await;
@@ -611,6 +634,29 @@ async fn mcp_publish_collective_mission_omits_contact_material_for_private_hive(
     assert!(
         content["hive_message"].get("contact_material").is_none(),
         "private collective Hive messages must not include coordinator contact material"
+    );
+    let hive = state.hive_registry.lock().await.get(&hive_id).unwrap();
+    let posts = state
+        .swarm_bridge
+        .list_topic_messages(
+            hive.network_id.as_deref(),
+            &hive.feed_key,
+            &hive.scope_hint,
+            10,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let notice = posts
+        .iter()
+        .find(|post| post.content["type"] == "collective_mission")
+        .unwrap();
+    let envelope = notice.agent_envelope.as_ref().unwrap();
+    assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    assert_eq!(
+        envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh")
     );
 }
 

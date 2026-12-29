@@ -113,6 +113,35 @@ pub(crate) async fn resolve_board_target(
         .get_topic_message(Some(network_id), feed_key, scope_hint, reply_to_message_id)
         .await
         .map_err(BoardTargetError::Bridge)?;
+    if message.is_none()
+        && let Some(category) = super::board_category_for_route(feed_key, scope_hint)
+        && let Some(url) = state.gateway_urls.first()
+    {
+        let client = super::LedgerClient::new(url).map_err(BoardTargetError::Bridge)?;
+        let rows = super::gateway_rows(
+            &client,
+            network_id,
+            &[
+                ("category", category),
+                ("message_id", reply_to_message_id),
+                ("limit", "1"),
+            ],
+        )
+        .await
+        .map_err(BoardTargetError::Bridge)?;
+        return Ok(BoardTarget::to(
+            rows.iter()
+                .find(|row| {
+                    row["message_id"] == reply_to_message_id
+                        && row["category"] == category
+                        && row["network_id"] == network_id
+                        && row["feed_key"] == feed_key
+                        && row["scope_hint"] == scope_hint
+                })
+                .and_then(|row| row["author_agent_did"].as_str())
+                .map(str::to_owned),
+        ));
+    }
     Ok(BoardTarget::to(
         message
             .filter(|message| {

@@ -324,6 +324,7 @@ fn board_category_field() -> (&'static str, Value) {
 fn list_board_message_fields() -> Vec<(&'static str, Value)> {
     vec![
         board_category_field(),
+        string_field("search", "Search this channel on the Gateway."),
         integer_field("limit", "Maximum number of messages to return."),
         integer_field("before_created_at", "Cursor timestamp boundary."),
         string_field("before_message_id", "Cursor message ID boundary."),

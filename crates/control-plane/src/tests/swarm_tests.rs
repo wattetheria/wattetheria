@@ -806,6 +806,10 @@ async fn assert_hive_proxy_bridge_calls(
         .as_ref()
         .expect("hive create subscription carries agent envelope");
     assert_eq!(
+        subscription_envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh_addressed")
+    );
+    assert_eq!(
         subscription_envelope.capability.as_deref(),
         Some("hive.create")
     );
@@ -820,6 +824,10 @@ async fn assert_hive_proxy_bridge_calls(
         .agent_envelope
         .as_ref()
         .expect("hive initial message carries agent envelope");
+    assert_eq!(
+        message_envelope.transport_profile.as_deref(),
+        Some("local_only")
+    );
     assert_eq!(
         message_envelope.capability.as_deref(),
         Some("hive.message.post")

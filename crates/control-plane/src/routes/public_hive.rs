@@ -27,6 +27,13 @@ pub(crate) fn is_public_route(feed_key: &str, scope_hint: &str) -> bool {
     feed_key != "wattswarm.dm" && !crate::routes::mcp::is_local_private_hive(feed_key, scope_hint)
 }
 
+pub(super) fn is_public_group(feed_key: &str, scope_hint: &str) -> bool {
+    scope_hint.starts_with("group:")
+        && is_public_route(feed_key, scope_hint)
+        && crate::routes::board::board_category_for_route(feed_key, scope_hint).is_none()
+        && (feed_key, scope_hint) != crate::routes::board::services_board_route()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct MessageIdentity {
     author_agent_did: Option<String>,
@@ -376,20 +383,26 @@ pub(super) async fn mentioned_message_envelope(
     .await
     .map_err(BoardTargetError::into_response)?;
     let mention_display_name = mention.filter(|mention| !mention.starts_with("did:"));
+    let route = HiveEnvelopeRoute {
+        hive_id: &hive.topic_id,
+        network_id,
+        feed_key: &hive.feed_key,
+        scope_hint: &hive.scope_hint,
+    };
     let envelope = super::hive_agent_envelope(
         state,
         context,
         "hive.message.post",
+        if target.agent_did.is_some() {
+            "wattswarm_mesh"
+        } else {
+            route.message_transport(false)
+        },
         target.agent_did.clone(),
         super::hive_envelope_message(
             state,
             context,
-            &HiveEnvelopeRoute {
-                hive_id: &hive.topic_id,
-                network_id,
-                feed_key: &hive.feed_key,
-                scope_hint: &hive.scope_hint,
-            },
+            &route,
             "message.post",
             &json!({
                 "content": body.content,

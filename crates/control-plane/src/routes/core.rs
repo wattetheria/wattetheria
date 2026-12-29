@@ -986,19 +986,8 @@ async fn commit_topic_reply(
     let requested_hive_id = topic_reply_hive_id(&body);
     let network_id = payload_string(&body.decision.payload, "/network_id")
         .or_else(|| payload_string(&body.event.payload, "/network_id"));
-    let reply_to_message_id = body
-        .decision
-        .payload
-        .get("reply_to_message_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            body.event
-                .payload
-                .get("message_id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        });
+    let reply_to_message_id = payload_text(&body.decision.payload, "reply_to_message_id")
+        .or_else(|| payload_text(&body.event.payload, "message_id"));
     let request_json = json!({
         "event_id": body.event.event_id.clone(),
         "event_type": body.event.event_type.clone(),
@@ -1052,6 +1041,7 @@ async fn commit_topic_reply(
             content,
             reply_to_message_id,
         },
+        crate::routes::topics::HivePostSource::AgentReply,
     )
     .await;
     if response.status().is_success()
