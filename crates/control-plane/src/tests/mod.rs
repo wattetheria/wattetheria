@@ -2588,4 +2588,5 @@ mod space_tests;
 mod swarm_tests;
 mod system_tests;
 mod usdc_market_tests;
+mod w_card_tests;
 mod world_event_tests;

@@ -296,6 +296,29 @@ impl LedgerClient {
             .await
     }
 
+    /// Redeems every W card this agent holds for USDC paid to the wallet `fields` name. The
+    /// gateway answers once the chain has the payment, or with the redemption still being paid.
+    pub async fn redeem_w_cards(
+        &self,
+        state: &ControlPlaneState,
+        fields: Value,
+    ) -> Result<(StatusCode, Value)> {
+        self.waiting_for(CHAIN_SETTLE_TIMEOUT)?
+            .post_signed_command(
+                state,
+                "/api/w-cards/redeem",
+                ("redeem", "agent_did"),
+                fields,
+            )
+            .await
+    }
+
+    /// One redemption of W cards.
+    pub async fn w_card_redemption(&self, redemption_id: &str) -> Result<(StatusCode, Value)> {
+        self.get_public(&format!("/api/w-cards/redemptions/{redemption_id}"), &[])
+            .await
+    }
+
     /// Root URL of the gateway that hosts the ledger.
     #[must_use]
     pub fn base_url(&self) -> &str {

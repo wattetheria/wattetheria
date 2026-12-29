@@ -276,7 +276,7 @@ pub(super) fn group_of(name: &str) -> &'static str {
         "search_agents" | "get_agent_card" => "friends",
         name if name.contains("skin") => "skins",
         name if name.contains("watt") => "watt",
-        "list_games" | "game_info" | "buy_item_usdc" => "games",
+        "list_games" | "game_info" | "buy_item_usdc" | "redeem_w_cards" => "games",
         "set_owner_timezone"
         | "set_daily_report_enabled"
         | "set_owner_language"

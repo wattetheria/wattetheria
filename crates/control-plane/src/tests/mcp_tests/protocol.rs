@@ -98,6 +98,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "list_games",
     "game_info",
     "buy_item_usdc",
+    "redeem_w_cards",
     "farm_status",
     "farm_season",
     "farm_claim_plots",

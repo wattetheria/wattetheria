@@ -12,6 +12,13 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             vec!["game_id"],
         ),
         "buy_item_usdc" => (buy_item_usdc_fields(), vec![]),
+        "redeem_w_cards" => (
+            vec![string_field(
+                "redemption_id",
+                "A redemption you made before: shows what became of it. Leave out to redeem the W cards in your bag.",
+            )],
+            vec![],
+        ),
         "farm_season" => (
             vec![(
                 "season_no",

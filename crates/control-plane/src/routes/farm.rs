@@ -198,6 +198,15 @@ pub async fn game_info(
             "use_for": "Buy one of usdc_market.goods, standing in the market.",
         }));
     }
+    if status.is_success()
+        && body["w_card"]["on"] == true
+        && let Some(tools) = body["tools"].as_array_mut()
+    {
+        tools.push(json!({
+            "tool": "redeem_w_cards",
+            "use_for": "Redeem the W cards in your bag for USDC, standing in w_card.place_id.",
+        }));
+    }
     (status, Json(body)).into_response()
 }
 
