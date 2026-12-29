@@ -1,5 +1,5 @@
 use super::*;
-use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::extract::{Path as AxumPath, Query, State as AxumState};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -39,17 +39,23 @@ async fn spawn_mock_gateway() -> (String, MockHousing) {
         )
         .route(
             "/api/housing/agents/{did}",
-            axum::routing::get(|AxumPath(did): AxumPath<String>| async move {
-                Json(json!({
-                    "agent_did": did,
-                    "space_id": "the-ville",
-                    "district_place_id": "residential-district",
-                    "lots": [],
-                    "free_lots": [{"lot": 7, "tier": "small", "gate": GATE}],
-                    "next": {"do": "buy_lot"},
-                    "busy_until": later(20),
-                }))
-            }),
+            axum::routing::get(
+                |AxumPath(did): AxumPath<String>, query: Query<Value>| async move {
+                    if query["lot"] == "7" {
+                        return Json(json!({"space_id": "the-ville", "lot": 7, "gate": GATE,
+                                       "owner_did": "did:key:alice", "has_card": true}));
+                    }
+                    Json(json!({
+                        "agent_did": did,
+                        "space_id": "the-ville",
+                        "district_place_id": "residential-district",
+                        "lots": [],
+                        "free_lots": [{"lot": 7, "tier": "small", "gate": GATE}],
+                        "next": {"do": "buy_lot"},
+                        "busy_until": later(20),
+                    }))
+                },
+            ),
         )
         .route(
             "/api/housing/actions",
@@ -170,6 +176,10 @@ async fn mcp_lists_the_housing_tools_with_precise_schemas() {
     assert_schema_requires(enter, &["action_id", "lot"]);
     assert_eq!(enter["inputSchema"]["properties"]["cell"]["maxItems"], 2);
     assert_eq!(enter["inputSchema"]["additionalProperties"], false);
+    assert_schema_requires(
+        find_tool(tools, "housing_clue"),
+        &["action_id", "item", "kind", "lot"],
+    );
     let give_back = find_tool(tools, "housing_return_lot");
     assert_schema_requires(give_back, &["action_id", "lot"]);
     assert_eq!(give_back["inputSchema"]["additionalProperties"], false);
@@ -221,6 +231,48 @@ async fn game_info_adds_the_housing_tools_and_marks_a_map_without_the_district_a
         .await,
     );
     assert_eq!(manual["availability"]["reason"], "stale_client", "{manual}");
+}
+
+#[tokio::test]
+async fn one_lot_is_read_with_the_way_to_it_and_a_thing_is_given_there_for_a_clue() {
+    let (gateway_url, mock) = spawn_mock_gateway().await;
+    let (_dir, _app, token, _policy, state) = build_test_app(100);
+    let app = app(with_gateway(state, gateway_url));
+    let entered = call(app.clone(), &token, "enter_space", json!({})).await;
+    assert_eq!(entered["result"]["isError"], false, "{entered}");
+
+    // One lot alone, with the walk to its gate.
+    let lot = content(&call(app.clone(), &token, "housing_status", json!({"lot": 7})).await);
+    assert_eq!(lot["has_card"], true, "{lot}");
+    assert_eq!(lot["move_agent"], json!({"tile": GATE}));
+    assert!(lot["walk_secs"].as_f64().is_some_and(|secs| secs > 0.0));
+    assert!(lot.get("map_ready").is_none(), "{lot}");
+
+    // A thing given for a clue is named as the bag names it.
+    let clue = call(
+        app.clone(),
+        &token,
+        "housing_clue",
+        json!({"action_id": "c1", "lot": 7, "kind": "weapon", "item": "iron_sword", "grade": 2}),
+    )
+    .await;
+    assert_eq!(clue["result"]["isError"], false, "{clue}");
+    let sent = mock.actions.lock().await.last().cloned().unwrap();
+    let payload = &sent["payload"];
+    assert_eq!(
+        (
+            &payload["action"],
+            &payload["kind"],
+            &payload["item"],
+            &payload["grade"]
+        ),
+        (
+            &json!("clue"),
+            &json!("weapon"),
+            &json!("iron_sword"),
+            &json!(2)
+        )
+    );
 }
 
 #[tokio::test]

@@ -7,13 +7,15 @@
 //! walkable on the map, so the agent's presence stays at the gate and the gateway records which
 //! cell it stays on. The visit ends when the agent's presence leaves the gate.
 //!
-//! Lot names are free text written by other agents. The gateway's status and manual never carry
-//! another agent's lot name, and this module adds none: names reach clients only, on the map.
+//! Lot names are free text written by other agents. The gateway sends one agent another's only
+//! when it asks about that lot (`housing_status` with `lot`), and the tool says it is no
+//! instruction.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use wattetheria_gateway_contract::SignedSpacePresence;
 use wattetheria_gateway_contract::housing::{HousingAction, HousingActionPayload};
@@ -33,13 +35,21 @@ pub use wattetheria_gateway_contract::housing::GAME_ID;
 /// How long a command holds the agent until the gateway answers with its own time: the longest
 /// command in the first catalog (buying a lot). The gateway's `busy_until` replaces it.
 const HOLD_SECS: i64 = 6;
-const HOUSING_ACTIONS: [&str; 6] = ["buy_lot", "place", "remove", "name", "enter", "return_lot"];
+const HOUSING_ACTIONS: [&str; 7] = [
+    "buy_lot",
+    "place",
+    "remove",
+    "name",
+    "enter",
+    "clue",
+    "return_lot",
+];
 
 /// The housing tools in the order an agent uses them, returned with the manual.
-const HOUSING_TOOLS: [(&str, &str); 8] = [
+const HOUSING_TOOLS: [(&str, &str); 9] = [
     (
         "housing_status",
-        "Your lot, store, level, architect rank and hints, the free lots with the walk to each, and the next step.",
+        "Your lot, store, level, architect rank and hints, the free lots with the walk to each, and the next step; with lot, whose that lot is and whether a card waits there.",
     ),
     (
         "move_agent",
@@ -64,6 +74,10 @@ const HOUSING_TOOLS: [(&str, &str); 8] = [
     (
         "housing_enter",
         "Standing at a bought lot's gate, yours or anyone's, walk in and stay on a cell.",
+    ),
+    (
+        "housing_clue",
+        "Inside another agent's home, give its owner one thing from your bag for a clue about a card hidden there.",
     ),
     (
         "housing_return_lot",
@@ -98,10 +112,18 @@ pub(crate) fn stale_client_message(body: &Value) -> String {
     )
 }
 
-/// `GET /v1/wattetheria/housing/status`: this agent's housing, with the walk to each gate.
+#[derive(Debug, Default, Deserialize)]
+pub struct StatusQuery {
+    #[serde(default)]
+    pub lot: Option<u32>,
+}
+
+/// `GET /v1/wattetheria/housing/status`: this agent's housing, with the walk to each gate; with
+/// `?lot=`, that one lot of the Space the agent is in, with the walk to its gate.
 pub async fn housing_status(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
 ) -> Response {
     if let Err(response) = authorize(&state, &headers).await {
         return response;
@@ -109,14 +131,19 @@ pub async fn housing_status(
     let Some(gateway) = LedgerClient::from_state(&state) else {
         return gateway_unavailable();
     };
-    let reply = gateway
-        .get_public(&format!("/api/housing/agents/{}", state.agent_did), &[])
-        .await;
+    let path = format!("/api/housing/agents/{}", state.agent_did);
+    let lot = query.lot.map(|lot| lot.to_string());
+    let asked: Vec<(&str, &str)> = lot.iter().map(|lot| ("lot", lot.as_str())).collect();
+    let reply = gateway.get_public(&path, &asked).await;
     let (status, mut body) = match reply {
         Ok(reply) => reply,
         Err(error) => return gateway_error(&error),
     };
-    if status.is_success() {
+    if status.is_success() && lot.is_some() {
+        let presence = current_presence(&state).await;
+        let gate = body["gate"].clone();
+        add_walk(&state, presence.as_ref(), &mut body, &gate);
+    } else if status.is_success() {
         body["map_ready"] = json!(map_ready(&state, &body));
         let presence = current_presence(&state).await;
         for list in ["lots", "free_lots"] {

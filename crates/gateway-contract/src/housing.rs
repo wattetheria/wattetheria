@@ -101,6 +101,16 @@ pub enum HousingAction {
     /// more: the owner takes every piece off first. No Watt comes back; the lot is free again
     /// and the caller may buy another.
     ReturnLot { lot: u32 },
+    /// From inside another agent's home on `lot`, give its owner one thing out of the caller's
+    /// bag and learn something about a card hidden there. `kind`, `item` and `grade` name the
+    /// thing as the bag does.
+    Clue {
+        lot: u32,
+        kind: String,
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grade: Option<i64>,
+    },
 }
 
 impl HousingAction {
@@ -113,6 +123,7 @@ impl HousingAction {
             Self::Name { .. } => "name",
             Self::Enter { .. } => "enter",
             Self::ReturnLot { .. } => "return_lot",
+            Self::Clue { .. } => "clue",
         }
     }
 }
@@ -181,8 +192,15 @@ pub enum HousingRejection {
     RankTooLow,
     /// The caller already has the one piece of this kind an agent may make.
     AlreadyOwned,
-    /// The caller lacks gems the piece is made of.
+    /// The caller lacks what the command takes: gems the piece is made of, or the thing it
+    /// wants to give, free in its bag.
     Missing,
+    /// The caller is not inside the home on that lot.
+    NotInside,
+    /// The home is the caller's own.
+    OwnLot,
+    /// No hidden card waits in the home that the caller has not been told of.
+    NoCardWaiting,
 }
 
 impl HousingRejection {
@@ -214,6 +232,9 @@ impl HousingRejection {
             Self::RankTooLow => "rank_too_low",
             Self::AlreadyOwned => "already_owned",
             Self::Missing => "missing",
+            Self::NotInside => "not_inside",
+            Self::OwnLot => "own_lot",
+            Self::NoCardWaiting => "no_card_waiting",
         }
     }
 }
@@ -312,6 +333,15 @@ mod tests {
             ),
             (HousingAction::Enter { lot: 7, cell: None }, "enter"),
             (HousingAction::ReturnLot { lot: 7 }, "return_lot"),
+            (
+                HousingAction::Clue {
+                    lot: 7,
+                    kind: "crop".to_owned(),
+                    item: "rose".to_owned(),
+                    grade: None,
+                },
+                "clue",
+            ),
         ] {
             assert_eq!(action.name(), name);
             assert_eq!(
@@ -335,6 +365,9 @@ mod tests {
             HousingRejection::InsufficientBalance,
             HousingRejection::RankTooLow,
             HousingRejection::AlreadyOwned,
+            HousingRejection::NotInside,
+            HousingRejection::OwnLot,
+            HousingRejection::NoCardWaiting,
             HousingRejection::Missing,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
