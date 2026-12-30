@@ -100,6 +100,54 @@ pub struct NodePresence {
     pub agent_did: String,
     pub last_heartbeat_ms: i64,
     pub heartbeat_interval_sec: i64,
+    /// The release the node runs, such as `1.4.5`. Nodes released before 1.4.5 send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+}
+
+/// The release this program was built as, such as `1.4.5`: the release build sets
+/// `WATTETHERIA_RELEASE`. A build without it has none.
+#[must_use]
+pub fn node_release() -> Option<&'static str> {
+    option_env!("WATTETHERIA_RELEASE").filter(|release| !release.is_empty())
+}
+
+/// The three numbers of a release such as `1.4.5` or `1.4.5-rc1`.
+#[must_use]
+pub fn release_numbers(release: &str) -> Option<[u64; 3]> {
+    let numbers = release
+        .split_once('-')
+        .map_or(release, |(numbers, _)| numbers);
+    let mut parts = numbers.split('.').map(str::parse::<u64>);
+    let numbers = [
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    ];
+    parts.next().is_none().then_some(numbers)
+}
+
+/// Whether a node that reports `release` meets the minimum release `min`. An empty minimum
+/// takes every node; a node that reports no release, or something that is no release, is below
+/// any minimum.
+#[must_use]
+pub fn release_allowed(min: &str, release: Option<&str>) -> bool {
+    if min.is_empty() {
+        return true;
+    }
+    match (release_numbers(min), release.and_then(release_numbers)) {
+        (Some(min), Some(release)) => release >= min,
+        _ => false,
+    }
+}
+
+/// What an agent is told when its node is below the minimum release `min`.
+#[must_use]
+pub fn node_too_old_message(min: &str) -> String {
+    format!(
+        "This node runs a version older than {min}. Update the node to {min} or later to enter \
+         the Space."
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +278,51 @@ impl SpacePresenceRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_compared_by_its_three_numbers() {
+        assert_eq!(release_numbers("1.4.5"), Some([1, 4, 5]));
+        assert_eq!(release_numbers("1.4.5-rc1"), Some([1, 4, 5]));
+        for not_a_release in ["", "1.4", "1.4.5.1", "v1.4.5", "1.4.x", "1.4.-5"] {
+            assert_eq!(release_numbers(not_a_release), None, "{not_a_release}");
+        }
+        // No minimum takes every node, also one that reports no release.
+        assert!(release_allowed("", None));
+        assert!(release_allowed("", Some("0.1.0")));
+        // By number, not by text: 1.10.0 is newer than 1.9.0.
+        assert!(release_allowed("1.4.5", Some("1.4.5")));
+        assert!(release_allowed("1.4.5", Some("1.4.5-rc1")));
+        assert!(release_allowed("1.9.0", Some("1.10.0")));
+        assert!(release_allowed("1.4.5", Some("2.0.0")));
+        assert!(!release_allowed("1.4.5", Some("1.4.4")));
+        assert!(!release_allowed("1.10.0", Some("1.9.9")));
+        // A node that reports no release, or something that is none, is below any minimum.
+        assert!(!release_allowed("1.4.5", None));
+        assert!(!release_allowed("1.4.5", Some("latest")));
+        assert_eq!(
+            node_too_old_message("1.4.5"),
+            "This node runs a version older than 1.4.5. Update the node to 1.4.5 or later to \
+             enter the Space."
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_from_before_releases_were_reported_reads_and_writes_as_it_was() {
+        let old = serde_json::json!({
+            "node_id": "node-a",
+            "agent_did": "did:key:agent-a",
+            "last_heartbeat_ms": 10_000,
+            "heartbeat_interval_sec": 20,
+        });
+        let heartbeat: NodePresence = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(heartbeat.release, None);
+        assert_eq!(serde_json::to_value(&heartbeat).unwrap(), old);
+        let mut new = old;
+        new["release"] = "1.4.5".into();
+        let heartbeat: NodePresence = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(heartbeat.release.as_deref(), Some("1.4.5"));
+        assert_eq!(serde_json::to_value(&heartbeat).unwrap(), new);
+    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

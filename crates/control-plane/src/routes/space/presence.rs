@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use wattetheria_gateway_contract::space::NodePresence;
+use wattetheria_gateway_contract::space::{NodePresence, node_release};
 use wattetheria_kernel::local_db::domain::ONLINE_PROOF;
 use wattetheria_kernel::online_proof::OnlineProofManager;
 
@@ -26,5 +26,6 @@ pub(crate) fn node_presence(state: &ControlPlaneState) -> Result<Option<NodePres
         heartbeat_interval_sec: proof["heartbeat_interval_sec"]
             .as_i64()
             .context("heartbeat proof missing heartbeat interval")?,
+        release: node_release().map(str::to_owned),
     }))
 }

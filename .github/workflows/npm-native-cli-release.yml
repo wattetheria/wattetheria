@@ -146,6 +146,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Build native CLI and Wattetheria kernel
+        env:
+          # The release the node reports to the gateway with its heartbeat.
+          WATTETHERIA_RELEASE: ${{ inputs.release_version }}
         run: cargo build --release -p wattetheria-client-cli -p wattetheria-kernel
 
       - name: Build Wattswarm node binaries

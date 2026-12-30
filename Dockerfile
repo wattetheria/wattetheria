@@ -122,6 +122,10 @@ RUN curl -fsSL \
       -o /tmp/wattetheria_sync.proto
 
 ENV WATTSWARM_SYNC_PROTO=/tmp/wattetheria_sync.proto
+# The release this node reports to the gateway with its heartbeat, such as 1.4.5; a build
+# without it reports none.
+ARG WATTETHERIA_RELEASE=
+ENV WATTETHERIA_RELEASE=${WATTETHERIA_RELEASE}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=secret,id=github_token \

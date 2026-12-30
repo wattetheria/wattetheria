@@ -32,6 +32,7 @@ pub async fn run_loop(ctx: LoopContext<'_>) -> Result<()> {
                             agent_did:lease.agent_did,
                             last_heartbeat_ms:lease.last_heartbeat * 1_000,
                             heartbeat_interval_sec:lease.heartbeat_interval_sec,
+                            release:wattetheria_kernel::space::node_release().map(str::to_owned),
                         })?,
                     });
                 }

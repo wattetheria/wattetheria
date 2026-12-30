@@ -29,6 +29,7 @@ build_args=(
   --platform "${PLATFORMS:-linux/amd64,linux/arm64}"
   --secret id=github_token,env=GITHUB_TOKEN
   --label "org.opencontainers.image.version=${RELEASE}"
+  --build-arg "WATTETHERIA_RELEASE=${RELEASE}"
 )
 
 if [ "${PUSH_BY_DIGEST:-0}" = "1" ]; then

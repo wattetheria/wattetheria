@@ -273,3 +273,39 @@ async fn a_space_the_gateway_opened_meanwhile_is_entered_at_once() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn a_node_older_than_the_gateway_takes_says_so_instead_of_entering() {
+    let (_dir, _app, token, _policy, mut state) = build_test_app(100);
+    let (first, _second) = two_spaces(&mut state);
+    let spaces = json!([space(&first.space_id, "free", false)]);
+    // A test build is of no release, which is older than any minimum.
+    let (url, _) = gateway(
+        StatusCode::OK,
+        json!({"spaces": spaces, "min_node_release": "1.4.5"}),
+    )
+    .await;
+    state.gateway_urls = vec![url];
+    let refused = enter(&state, &token, json!({})).await;
+    assert_eq!(
+        refused,
+        json!({
+            "error": "node_too_old",
+            "message": "This node runs a version older than 1.4.5. Update the node to 1.4.5 or \
+                        later to enter the Space.",
+            "details": {"min_node_release": "1.4.5", "node_release": null},
+        })
+    );
+    assert!(state.own_space_presence.lock().await.active_space.is_none());
+    assert!(state.own_space_presence.lock().await.networks.is_empty());
+
+    // A gateway that names no minimum takes it.
+    let (url, _) = gateway(
+        StatusCode::OK,
+        json!({"spaces": spaces, "min_node_release": null}),
+    )
+    .await;
+    state.gateway_urls = vec![url];
+    let entered = enter(&state, &token, json!({})).await;
+    assert_eq!(entered["presence"]["record"]["space_id"], first.space_id);
+}

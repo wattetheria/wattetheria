@@ -276,10 +276,15 @@ pub(crate) async fn enter_space(
             }
             Json(response).into_response()
         }
-        Err(error) => match error.downcast_ref::<room::SpaceFull>() {
-            Some(full) => (StatusCode::CONFLICT, Json(full.body())).into_response(),
-            None => bad_request(&error),
-        },
+        Err(error) => {
+            if let Some(full) = error.downcast_ref::<room::SpaceFull>() {
+                (StatusCode::CONFLICT, Json(full.body())).into_response()
+            } else if let Some(too_old) = error.downcast_ref::<room::NodeTooOld>() {
+                (StatusCode::CONFLICT, Json(too_old.body())).into_response()
+            } else {
+                bad_request(&error)
+            }
+        }
     }
 }
 

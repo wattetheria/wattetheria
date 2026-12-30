@@ -8,7 +8,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use catalog::{SpaceCatalog, SpaceCatalogEntry, SpaceCatalogVersion};
-pub use wattetheria_gateway_contract::space::NodePresence;
+pub use wattetheria_gateway_contract::space::{NodePresence, node_release};
 pub use wattetheria_gateway_contract::{SpacePresenceRecord, WorldEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
