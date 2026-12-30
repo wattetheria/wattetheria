@@ -211,7 +211,24 @@ async fn board_default_subscription_does_not_depend_on_topic_bridge_flag() {
 
 #[tokio::test]
 async fn public_bootstrap_board_subscription_covers_all_board_channels() {
-    let (_dir, _router, _token, _policy, state) = build_test_app(100);
+    let (_dir, _router, _token, _policy, mut state) = build_test_app(100);
+    // A previous bootstrap startup marked each full subscription separately.
+    let ordinary = Arc::new(MockSwarmBridge::default_for(state.agent_did.clone()));
+    state.swarm_bridge = ordinary.clone();
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    assert_eq!(ordinary.subscriptions.lock().await.len(), 2);
+    let managed: std::collections::BTreeSet<String> = state
+        .local_db
+        .load_domain_or_default("board.addressed_channels")
+        .unwrap();
+    let full: std::collections::BTreeSet<_> = managed
+        .iter()
+        .map(|topic| format!("full:{topic}"))
+        .collect();
+    state
+        .local_db
+        .save_domain("board.addressed_channels", &full)
+        .unwrap();
     let local_node_id = state.agent_did.clone();
     let mut bridge = MockSwarmBridge::default_for(state.agent_did.clone());
     bridge.public_bootstrap = true;
@@ -224,8 +241,20 @@ async fn public_bootstrap_board_subscription_covers_all_board_channels() {
     ensure_startup_board_subscriptions(&state)
         .await
         .expect("bootstrap Board subscriptions");
+    ensure_startup_board_subscriptions(&state).await.unwrap();
 
     let subscriptions = bridge.subscriptions.lock().await;
+    assert_eq!(subscriptions.len(), 6);
+    for subscription in subscriptions.iter() {
+        let envelope = subscription.5.as_ref().unwrap();
+        let expected = if subscription.2 == SERVICES_BOARD_FEED_KEY {
+            "wattswarm_mesh"
+        } else {
+            "wattswarm_mesh_addressed"
+        };
+        assert_eq!(envelope.transport_profile.as_deref(), Some(expected));
+        assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    }
     let active_scopes = subscriptions
         .iter()
         .filter(|subscription| subscription.4)

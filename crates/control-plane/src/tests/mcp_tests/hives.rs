@@ -1166,6 +1166,34 @@ async fn public_hive_upgrade_only_switches_joined_groups_on_the_current_network(
         Some("wattswarm_mesh_addressed")
     );
     assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    drop(calls);
+    let mut bootstrap = MockSwarmBridge::default_for("hive-transport".to_owned());
+    bootstrap.public_bootstrap = true;
+    let bootstrap = Arc::new(bootstrap);
+    state.swarm_bridge = bootstrap.clone();
+    state
+        .local_db
+        .save_domain(
+            "hive.addressed_networks",
+            &std::collections::BTreeSet::from([format!("full:{network}")]),
+        )
+        .unwrap();
+    migrate_public_hive_subscriptions(&state).await.unwrap();
+    migrate_public_hive_subscriptions(&state).await.unwrap();
+    let calls = bootstrap.subscriptions.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].3, "group:joined");
+    let envelope = calls[0].5.as_ref().unwrap();
+    assert_eq!(
+        envelope.transport_profile.as_deref(),
+        Some("wattswarm_mesh_addressed")
+    );
+    assert_envelope_signature_valid(envelope, &state.identity.public_key);
+    let migrated: std::collections::BTreeSet<String> = state
+        .local_db
+        .load_domain_or_default("hive.addressed_networks")
+        .unwrap();
+    assert_eq!(migrated, std::collections::BTreeSet::from([network]));
     let commands = mission_gateway::mission_gateway(&state)
         .lock()
         .await

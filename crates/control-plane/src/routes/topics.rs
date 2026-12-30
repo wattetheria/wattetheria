@@ -1150,6 +1150,7 @@ pub(crate) async fn migrate_public_hive_subscriptions(
         };
         set_hive_subscription(state, &context, &route, true).await?;
     }
+    migrated.remove(&format!("full:{network_id}"));
     migrated.insert(network_id);
     state.local_db.save_domain(MIGRATED, &migrated)
 }

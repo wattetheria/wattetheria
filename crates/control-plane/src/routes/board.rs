@@ -226,6 +226,7 @@ fn board_message_error(message: &Value) -> Option<Response> {
 #[derive(Clone, Copy)]
 struct BoardEnvelopeRoute<'a> {
     capability: &'a str,
+    transport: &'static str,
     action: &'a str,
     network_id: &'a str,
     feed_key: &'a str,
@@ -363,19 +364,10 @@ fn board_envelope(
     route: BoardEnvelopeRoute<'_>,
     payload: &Value,
 ) -> anyhow::Result<wattetheria_kernel::swarm_bridge::SwarmAgentEnvelope> {
-    let transport = if route.capability == "board.channel.subscribe"
-        && board_category_for_route(route.feed_key, route.scope_hint).is_some()
-    {
-        "wattswarm_mesh_addressed"
-    } else if route.capability == "board.message.publish" && route.target_agent_id.is_none() {
-        "local_only"
-    } else {
-        "wattswarm_mesh"
-    };
     build_signed_agent_envelope_with_protocol(
         state,
         "google_a2a",
-        transport,
+        route.transport,
         SignedAgentEnvelopeArgs {
             source_agent_id: context_agent_did(state, context),
             source_public_id: context_public_id(context),
@@ -408,7 +400,7 @@ fn created_by_public_id(context: &IdentityContextView) -> String {
         .unwrap_or_else(|| context.public_memory_owner.controller.clone())
 }
 
-// A managed channel has already switched to addressed history, or was explicitly left.
+// A managed channel has switched to addressed history or was explicitly left.
 const MANAGED_CHANNELS: &str = "board.addressed_channels";
 type ManagedChannels = std::collections::BTreeSet<String>;
 
@@ -446,6 +438,7 @@ async fn persist_board_subscription(
     if board_category_for_route(feed_key, scope_hint).is_some() {
         let mut managed: ManagedChannels =
             state.local_db.load_domain_or_default(MANAGED_CHANNELS)?;
+        managed.remove(&format!("full:{topic_id}"));
         managed.insert(topic_id);
         state.local_db.save_domain(MANAGED_CHANNELS, &managed)?;
     }
@@ -480,6 +473,11 @@ async fn set_board_subscription(
         state,
         context,
         BoardEnvelopeRoute {
+            transport: if !active || board_category_for_route(feed_key, scope_hint).is_none() {
+                "wattswarm_mesh"
+            } else {
+                "wattswarm_mesh_addressed"
+            },
             capability: if active {
                 "board.channel.subscribe"
             } else {
@@ -525,19 +523,19 @@ async fn ensure_board_subscription(
     scope_hint: &str,
     display_name: &str,
 ) -> anyhow::Result<()> {
-    if board_category_for_route(feed_key, scope_hint).is_some()
-        && state
-            .local_db
-            .load_domain_or_default::<ManagedChannels>(MANAGED_CHANNELS)?
-            .contains(&topic_id_for(Some(network_id), feed_key, scope_hint))
-    {
-        return Ok(());
-    }
     let already_subscribed = {
         let registry = state.hive_registry.lock().await;
         local_board_subscription(&registry, network_id, feed_key, scope_hint)
     };
-    if !already_subscribed || board_category_for_route(feed_key, scope_hint).is_some() {
+    let board = board_category_for_route(feed_key, scope_hint).is_some();
+    if board {
+        let managed: ManagedChannels = state.local_db.load_domain_or_default(MANAGED_CHANNELS)?;
+        let topic = topic_id_for(Some(network_id), feed_key, scope_hint);
+        if managed.contains(&topic) {
+            return Ok(());
+        }
+    }
+    if !already_subscribed || board {
         set_board_subscription(
             state,
             context,
@@ -581,7 +579,6 @@ pub(crate) async fn ensure_startup_board_subscriptions(
     let context = resolve_identity_context(state, None, None).await;
     let network_id = resolve_network_id(state, None).await?;
     ensure_default_board_subscriptions(state, &context, &network_id).await?;
-
     let bootstrap = state.swarm_bridge.public_bootstrap().await?;
     for channel in BOARD_CHANNELS
         .iter()
@@ -856,6 +853,11 @@ pub(crate) async fn post_board_message(
         &context,
         BoardEnvelopeRoute {
             capability: "board.message.publish",
+            transport: if target.agent_did.is_some() {
+                "wattswarm_mesh"
+            } else {
+                "local_only"
+            },
             action: "message.post",
             network_id: &network_id,
             feed_key: category.feed_key,
@@ -1167,6 +1169,7 @@ async fn post_service_agent_board_message(
         context,
         BoardEnvelopeRoute {
             capability: "board.service_agent.message.publish",
+            transport: "wattswarm_mesh",
             action: "message.post",
             network_id,
             feed_key,
