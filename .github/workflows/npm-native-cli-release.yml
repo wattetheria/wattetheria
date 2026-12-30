@@ -34,7 +34,7 @@ jobs:
       matrix:
         include:
           - target_key: darwin-arm64
-            runs_on: macos-latest
+            runs_on: macos-15
             platform: darwin
             arch: arm64
             binary: target/release/wattetheria-client-cli
