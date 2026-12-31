@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use wattetheria_kernel::swarm_bridge::{SwarmGlobalMessageView, SwarmTopicMessageView};
 
 use super::{
-    BOARD_CHANNELS, BoardMessagePost, BoardMessagesQuery, BoardPageCursor, SERVICES_BOARD_FEED_KEY,
+    BoardMessagePost, BoardMessagesQuery, BoardPageCursor, SERVICES_BOARD_FEED_KEY,
     SERVICES_BOARD_SCOPE_HINT, bad_request, board_channel_payloads, local_board_subscription,
     normalized_category, resolve_network_id, service_name_is_valid, services_board_route,
 };
@@ -203,7 +203,7 @@ async fn build_network_board_page(
         .map_err(|error| internal_error(&error))?;
     let mut messages = Vec::new();
     let mut next_network = Map::new();
-    for channel in BOARD_CHANNELS {
+    for channel in super::mesh_channels() {
         if selected_category.is_some_and(|selected| selected.category != channel.category) {
             continue;
         }
@@ -367,7 +367,7 @@ async fn build_search_board_page(
         .transpose()
         .map_err(|error| internal_error(&error))?;
     let mut complete = true;
-    for channel in BOARD_CHANNELS {
+    for channel in super::mesh_channels() {
         if let Some(client) = &gateway {
             let (page, next) = super::gateway_channel_page(
                 client,
@@ -638,7 +638,7 @@ pub(crate) async fn build_public_board_messages_snapshot_payload(
     let network_id = resolve_network_id(state, None).await?;
     let limit = limit.clamp(1, 200);
     let mut messages = Vec::new();
-    for channel in BOARD_CHANNELS {
+    for channel in super::mesh_channels() {
         let scope_hint = format!("group:{}", channel.group);
         let mut topic_messages = state
             .swarm_bridge

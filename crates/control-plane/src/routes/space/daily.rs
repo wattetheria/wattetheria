@@ -7,7 +7,13 @@
 //! node's maintenance tick asks whether it is due; nothing else runs on a timer. A day the node
 //! was off is not sent later: only yesterday is ever reported. The report is on by default; the
 //! agent turns it off with `set_daily_report_enabled` when its owner does not want it.
+//!
+//! An agent that wears a skin of the shop gets a `daily_skin` event first, one maintenance
+//! round before the report: the skin's pictures in something the agent did yesterday, as files
+//! beside the node. Two events wake the agent twice, so its owner gets two messages. When the
+//! pictures cannot be had the skin's event is left out for the day and the report goes as ever.
 
+use super::skins;
 use crate::auth::{authorize, internal_error};
 use crate::ledger_client::LedgerClient;
 use crate::routes::agent_events::{
@@ -31,6 +37,18 @@ const DOMAIN: &str = "daily_report_day";
 const TIMEZONE_DOMAIN: &str = "owner_timezone";
 /// Whether the owner wants the daily report; on until the agent turns it off.
 const ENABLED_DOMAIN: &str = "daily_report_enabled";
+/// The last day whose `daily_skin` event was sent or left out, like [`DOMAIN`].
+const SKIN_DOMAIN: &str = "daily_skin_day";
+/// For each scene, the last day a `daily_skin` event showed it.
+const SKIN_SCENES_DOMAIN: &str = "daily_skin_scenes";
+/// The scene shown when the agent did none of [`SCENES`] yesterday: walking and standing.
+const IDLE_SCENE: &str = "idle";
+/// The scenes a skin has pictures of, each with where the agent's report says it did that.
+const SCENES: [(&str, &str); 3] = [
+    ("farm", "/farm/actions"),
+    ("hunt", "/hunt/fights"),
+    ("build", "/housing/placed/pieces"),
+];
 /// The owner's local hour the report goes out at, once the time zone is known.
 const SEND_HOUR: u32 = 8;
 /// Days of the agent's activity the node keeps; older rows go when a report is sent.
@@ -139,6 +157,10 @@ pub(crate) async fn send_due_report(state: &ControlPlaneState) -> usize {
     let Some(gateway) = LedgerClient::from_state(state) else {
         return 0;
     };
+    // The skin's event goes first and ends the round: the report follows in the next one.
+    if skin_round(state, &gateway, day, offset_secs, now).await {
+        return 0;
+    }
     let report = match read_report(state, &gateway, day, timezone, offset_secs).await {
         Ok(report) => report,
         Err(error) => {
@@ -146,20 +168,41 @@ pub(crate) async fn send_due_report(state: &ControlPlaneState) -> usize {
             return 0;
         }
     };
+    if !deliver(state, "daily_report", day, report, now).await {
+        return 0;
+    }
+    if let Err(error) = state.local_db.save_domain(DOMAIN, &day) {
+        tracing::warn!(error = %format!("{error:#}"), "failed to save the daily report day");
+    }
+    let keep_from = (now - TimeDelta::days(ACTIVITY_KEEP_DAYS)).timestamp_millis();
+    if let Err(error) = state.local_db.prune_agent_activity_before(keep_from) {
+        tracing::warn!(error = %format!("{error:#}"), "failed to prune the agent activity");
+    }
+    1
+}
+
+/// Hands the agent one of the day's events; whether the agent took it.
+async fn deliver(
+    state: &ControlPlaneState,
+    event_type: &str,
+    day: NaiveDate,
+    payload: Value,
+    now: DateTime<Utc>,
+) -> bool {
     let created_at = now.timestamp_millis().max(0).cast_unsigned();
     let event = AgentEventEnvelope {
-        event_id: format!("daily_report:{}:{day}", state.agent_did),
-        event_type: "daily_report".to_owned(),
+        event_id: format!("{event_type}:{}:{day}", state.agent_did),
+        event_type: event_type.to_owned(),
         source_kind: "space".to_owned(),
         source_node_id: None,
         target_agent_id: Some(state.agent_did.clone()),
         target_executor: None,
         agent_envelope: None,
-        payload: report,
+        payload,
         requires_commit: false,
         allowed_actions: vec!["ignore".to_owned()],
         correlation_id: None,
-        dedupe_key: Some(format!("daily_report:{day}")),
+        dedupe_key: Some(format!("{event_type}:{day}")),
         created_at,
     };
     let response = process_agent_event_decision(state, event, None, created_at).await;
@@ -171,17 +214,118 @@ pub(crate) async fn send_due_report(state: &ControlPlaneState) -> usize {
         .and_then(|body| serde_json::from_slice::<AgentEventCallbackResponse>(&body).ok())
         .is_some_and(|answer| answer.ok);
     if !status.is_success() || !accepted {
-        tracing::debug!(%day, %status, accepted, "daily report not delivered");
-        return 0;
+        tracing::debug!(%day, %status, accepted, event_type, "daily event not delivered");
     }
-    if let Err(error) = state.local_db.save_domain(DOMAIN, &day) {
-        tracing::warn!(error = %format!("{error:#}"), "failed to save the daily report day");
+    status.is_success() && accepted
+}
+
+/// The day's `daily_skin` event, when it is still to be sent and the agent wears a skin of the
+/// shop. `true` ends this maintenance round: the event went out, is waiting to be taken, or
+/// was left out for the day because its pictures could not be had. `false` lets the report go.
+async fn skin_round(
+    state: &ControlPlaneState,
+    gateway: &LedgerClient,
+    day: NaiveDate,
+    offset_secs: i32,
+    now: DateTime<Utc>,
+) -> bool {
+    let handled = state
+        .local_db
+        .load_domain::<NaiveDate>(SKIN_DOMAIN)
+        .ok()
+        .flatten();
+    if handled.is_some_and(|handled| handled >= day) {
+        return false;
     }
-    let keep_from = (now - TimeDelta::days(ACTIVITY_KEEP_DAYS)).timestamp_millis();
-    if let Err(error) = state.local_db.prune_agent_activity_before(keep_from) {
-        tracing::warn!(error = %format!("{error:#}"), "failed to prune the agent activity");
+    let handle = || {
+        if let Err(error) = state.local_db.save_domain(SKIN_DOMAIN, &day) {
+            tracing::warn!(error = %format!("{error:#}"), "failed to save the daily skin day");
+        }
+    };
+    let query = [
+        ("day", day.to_string()),
+        ("offset_secs", offset_secs.to_string()),
+    ];
+    let query = query
+        .each_ref()
+        .map(|(name, value)| (*name, value.as_str()));
+    let path = format!("/api/agents/{}/daily", state.agent_did);
+    // Without the agent's day there is no report either: both wait.
+    let Ok((status, agent)) = gateway.get_public(&path, &query).await else {
+        return false;
+    };
+    let Some(key) = agent["skin"]["wearing"]["key"]
+        .as_str()
+        .filter(|_| status.is_success())
+    else {
+        return false;
+    };
+    let Ok(shop) = gateway.skin_shop().await else {
+        return false;
+    };
+    let Some(row) = skins::shop_row(&shop, key) else {
+        return false;
+    };
+    let mut shown: BTreeMap<String, NaiveDate> = state
+        .local_db
+        .load_domain_or_default(SKIN_SCENES_DOMAIN)
+        .unwrap_or_default();
+    let scene = pick_scene(&agent, &shown);
+    let Some(files) = skins::scene_files(state, gateway, row, scene).await else {
+        tracing::debug!(%day, key, scene, "daily skin left out: its pictures could not be had");
+        handle();
+        return true;
+    };
+    let payload = json!({
+        "day": day.to_string(),
+        "skin": {"key": row["key"], "name": row["name"]},
+        "scene": scene,
+        "files": files,
+    });
+    if deliver(state, "daily_skin", day, payload, now).await {
+        handle();
+        shown.insert(scene.to_owned(), day);
+        if let Err(error) = state.local_db.save_domain(SKIN_SCENES_DOMAIN, &shown) {
+            tracing::warn!(error = %format!("{error:#}"), "failed to save the daily skin scene");
+        }
     }
-    1
+    true
+}
+
+/// The scene of the day's skin pictures: of what the agent did yesterday (`agent` is its half
+/// of the report), the scene shown longest ago, one never shown first; walking and standing
+/// when it did none of them.
+fn pick_scene(agent: &Value, shown: &BTreeMap<String, NaiveDate>) -> &'static str {
+    SCENES
+        .into_iter()
+        .filter(|(_, done)| match agent.pointer(done) {
+            Some(Value::Object(actions)) => !actions.is_empty(),
+            Some(count) => count.as_i64().is_some_and(|count| count > 0),
+            None => false,
+        })
+        .map(|(scene, _)| scene)
+        .min_by_key(|scene| shown.get(*scene))
+        .unwrap_or(IDLE_SCENE)
+}
+
+/// Gives every skin the agent's report names (`skin.wearing`, `bought`, `received`, `given`,
+/// `seen`) its pictures as files beside the node. A skin whose pictures cannot be had goes
+/// without: the report does not wait for them.
+async fn add_skin_files(state: &ControlPlaneState, gateway: &LedgerClient, skin: &mut Value) {
+    if !skin.is_object() {
+        return;
+    }
+    let Ok(shop) = gateway.skin_shop().await else {
+        return;
+    };
+    if skin["wearing"].is_object() {
+        skins::add_files(state, gateway, &shop, &mut skin["wearing"]).await;
+    }
+    for list in ["bought", "received", "given", "seen"] {
+        for named in skin[list].as_array_mut().into_iter().flatten() {
+            skins::add_files(state, gateway, &shop, named).await;
+        }
+    }
 }
 
 /// The two halves of the owner's day from the gateway: `space` for everyone, `agent` for this
@@ -209,6 +353,7 @@ async fn read_report(
     let to = from + TimeDelta::days(1);
     let mut agent = agent;
     agent["activity"] = activity(state, from.timestamp_millis(), to.timestamp_millis())?;
+    add_skin_files(state, gateway, &mut agent["skin"]).await;
     let mut space = space;
     space["board"] = match crate::routes::board::channel_messages_between(
         state,

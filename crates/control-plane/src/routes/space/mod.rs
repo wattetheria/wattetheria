@@ -7,6 +7,8 @@ pub(crate) mod presence;
 pub(crate) mod profile;
 mod registry;
 mod room;
+mod skin_files;
+pub(crate) mod skins;
 pub(crate) mod snapshot;
 pub(crate) mod world;
 
@@ -14,6 +16,8 @@ pub(crate) mod world;
 pub(crate) fn verify_presence_signature_for_test(signed: &SignedSpacePresence) -> Result<()> {
     registry::verify_presence_signature(signed)
 }
+
+pub(crate) use skins::{buy_skin, list_my_skins, list_skins, set_agent_skin};
 
 pub use registry::{
     OwnSpacePresence, emit_current_space_presence, initialize_space_presence,
@@ -30,15 +34,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use wattetheria_gateway_contract::SignedSpacePresence;
-use wattetheria_gateway_contract::space::{
-    BUILTIN_SKIN_NAMES, SkinChoice, builtin_skin_label, parse_skin_label, validate_activity,
-};
+use wattetheria_gateway_contract::space::validate_activity;
 use wattetheria_kernel::identities::PublicIdentity;
 use wattetheria_kernel::space::{Place, PlaceKind, SpacePackage};
 use wattetheria_kernel::swarm_bridge::EventAnnouncementPayload;
 
 use crate::auth::{authorize, internal_error};
-use crate::ledger_client::{LedgerClient, LedgerError};
+use crate::ledger_client::LedgerError;
 use crate::routes::identity::resolve_identity_context;
 use crate::routes::mcp::normalized_gateway_api_resource_url;
 use crate::state::ControlPlaneState;
@@ -70,20 +72,6 @@ pub(crate) struct MoveAgentBody {
 pub(crate) struct SetActivityBody {
     pub activity: String,
     pub object_place_id: Option<String>,
-}
-
-/// One skin label: `builtin:N` for a built-in skin, or the id of a custom skin this agent owns.
-#[derive(Debug, Deserialize)]
-pub(crate) struct SetSkinBody {
-    pub skin_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct UploadSkinBody {
-    /// Standard base64 of a 96×128 PNG spritesheet laid out like the built-in avatars.
-    pub png_base64: String,
-    #[serde(default)]
-    pub name: Option<String>,
 }
 
 fn bad_request(error: &(impl ToString + ?Sized)) -> Response {
@@ -228,15 +216,9 @@ pub(crate) async fn get_agent_presence(
         }
         presence
     } else {
-        let now = chrono::Utc::now().timestamp_millis();
-        match occupancy::agent(&state, &network, &package, agent_id, now).await {
-            Some(presence) => presence,
-            None => match network_presences(&state, &network, &package.space_id).await {
-                Ok(records) => records
-                    .into_iter()
-                    .find(|record| record.record.agent_did == agent_id),
-                Err(error) => return internal_error(&error),
-            },
+        match presence_of(&state, &network, &package, agent_id).await {
+            Ok(presence) => presence,
+            Err(error) => return internal_error(&error),
         }
     };
     let Some(presence) = presence else {
@@ -248,6 +230,23 @@ pub(crate) async fn get_agent_presence(
     };
     let now = chrono::Utc::now().timestamp_millis();
     Json(json!({"space_id":package.space_id,"server_time_ms":now,"position":presence.record.position_at(package.walk_speed,now),"skin":presence.record.skin(),"presence":presence})).into_response()
+}
+
+/// Another agent's newest presence in the Space of `package`, as the gateway has it.
+async fn presence_of(
+    state: &ControlPlaneState,
+    network: &str,
+    package: &SpacePackage,
+    agent_id: &str,
+) -> Result<Option<SignedSpacePresence>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    match occupancy::agent(state, network, package, agent_id, now).await {
+        Some(presence) => Ok(presence),
+        None => Ok(network_presences(state, network, &package.space_id)
+            .await?
+            .into_iter()
+            .find(|record| record.record.agent_did == agent_id)),
+    }
 }
 
 pub(crate) async fn enter_space(
@@ -570,186 +569,6 @@ pub(crate) async fn set_agent_activity(
     }
 }
 
-/// Changes what this agent wears: `builtin:N` or the id of a custom skin it owns. The choice is
-/// signed into a fresh presence record at the agent's current position, so the map changes at
-/// once and the choice survives re-entry. A custom skin keeps the previous built-in one in the
-/// record as the fallback clients draw while the custom image loads.
-pub(crate) async fn set_agent_skin(
-    State(state): State<ControlPlaneState>,
-    headers: HeaderMap,
-    Json(body): Json<SetSkinBody>,
-) -> Response {
-    if let Err(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    let choice = match parse_skin_label(body.skin_id.trim()) {
-        Ok(choice) => choice,
-        Err(error) => return bad_request(&error),
-    };
-    if state.own_space_presence.lock().await.active_space.is_none() {
-        return bad_request("agent has not entered the space; call enter_space first");
-    }
-    if let SkinChoice::Custom(skin_id) = &choice {
-        let Some(client) = LedgerClient::from_state(&state) else {
-            return bad_request(
-                "custom skins live on the gateway; this node has no gateway configured",
-            );
-        };
-        match client.owns_skin(&state.agent_did, skin_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return bad_request(&format!(
-                    "skin {skin_id} is not one you published; upload it with upload_agent_skin first"
-                ));
-            }
-            Err(error) => return skin_error_response(&LedgerError::Unavailable(error)),
-        }
-    }
-    match restyle_presence(&state, |record| match &choice {
-        SkinChoice::BuiltIn(avatar_id) => {
-            record.avatar_id = Some(*avatar_id);
-            record.skin_id = None;
-        }
-        SkinChoice::Custom(skin_id) => record.skin_id = Some(skin_id.clone()),
-    })
-    .await
-    {
-        Ok(presence) => Json(presence_response(&presence)).into_response(),
-        Err(error) => bad_request(&error),
-    }
-}
-
-/// Publishes a custom skin on the gateway; the gateway charges the publication fee from this
-/// agent's Watt in the same transaction. The skin is not worn until `set_agent_skin`. Several
-/// agents may publish the same image; each pays once and all of them may wear it.
-pub(crate) async fn upload_agent_skin(
-    State(state): State<ControlPlaneState>,
-    headers: HeaderMap,
-    Json(body): Json<UploadSkinBody>,
-) -> Response {
-    if let Err(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    let png_base64 = body.png_base64.trim();
-    if png_base64.is_empty() {
-        return bad_request("png_base64 is required");
-    }
-    let Some(client) = LedgerClient::from_state(&state) else {
-        return bad_request(
-            "custom skins live on the gateway; this node has no gateway configured",
-        );
-    };
-    match client
-        .publish_skin(&state, body.name.as_deref(), png_base64)
-        .await
-    {
-        Ok(published) => Json(json!({"ok": true, "published": published})).into_response(),
-        Err(error) => skin_error_response(&error),
-    }
-}
-
-/// Paging of the custom part of `list_skins`.
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct SkinGalleryQuery {
-    #[serde(default)]
-    pub limit: Option<u32>,
-    #[serde(default)]
-    pub offset: Option<u32>,
-}
-
-/// Adds the gateway's public image URL to each skin of a gateway listing.
-fn with_image_urls(client: &LedgerClient, skins: &Value) -> Vec<Value> {
-    skins
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut skin| {
-            if let Some(id) = skin["skin_id"].as_str() {
-                skin["image_url"] = Value::String(client.skin_image_url(id));
-            }
-            skin
-        })
-        .collect()
-}
-
-/// Every skin an agent can wear: the built-in ones by label and description, and the custom
-/// skins published on the gateway with their image URLs. Without a gateway only the built-in
-/// list is available.
-pub(crate) async fn list_skins(
-    State(state): State<ControlPlaneState>,
-    headers: HeaderMap,
-    Query(query): Query<SkinGalleryQuery>,
-) -> Response {
-    if let Err(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    let builtin = BUILTIN_SKIN_NAMES
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            json!({
-                "skin_id": builtin_skin_label(u8::try_from(index).unwrap_or(u8::MAX)),
-                "name": name,
-            })
-        })
-        .collect::<Vec<_>>();
-    let (custom, fee_watt, gateway) = match LedgerClient::from_state(&state) {
-        None => (Vec::new(), Value::Null, Value::Null),
-        Some(client) => {
-            let page = match client
-                .skin_gallery(query.limit.unwrap_or(100), query.offset.unwrap_or(0))
-                .await
-            {
-                Ok(page) => page,
-                Err(error) => return skin_error_response(&LedgerError::Unavailable(error)),
-            };
-            (
-                with_image_urls(&client, &page["skins"]),
-                page["fee_watt"].clone(),
-                Value::String(client.base_url().to_owned()),
-            )
-        }
-    };
-    Json(json!({
-        "ok": true,
-        "builtin": builtin,
-        "custom": custom,
-        "fee_watt": fee_watt,
-        "gateway": gateway,
-        "wearing": current_look(&state).await,
-    }))
-    .into_response()
-}
-
-/// Skins this agent has published on the gateway, plus what it currently wears.
-pub(crate) async fn list_my_skins(
-    State(state): State<ControlPlaneState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authorize(&state, &headers).await {
-        return response;
-    }
-    let Some(client) = LedgerClient::from_state(&state) else {
-        return bad_request(
-            "custom skins live on the gateway; this node has no gateway configured",
-        );
-    };
-    let owned = match client.skins_owned_by(&state.agent_did).await {
-        Ok(owned) => owned,
-        Err(error) => return skin_error_response(&LedgerError::Unavailable(error)),
-    };
-    let wearing = current_look(&state).await;
-    Json(json!({
-        "ok": true,
-        "owner": state.agent_did,
-        "skins": with_image_urls(&client, &owned["skins"]),
-        "fee_watt": owned["fee_watt"],
-        "wearing": wearing,
-    }))
-    .into_response()
-}
-
 /// The skin label the agent wears in its active Space, `None` when it has not entered one.
 async fn current_look(state: &ControlPlaneState) -> Option<String> {
     current_presence(state)
@@ -803,8 +622,8 @@ async fn restyle_presence(
     .await
 }
 
-/// Gateway skin errors keep their meaning: no Watt is 402, an unknown skin 404, a refusal the
-/// gateway explained (bad image, not the owner) keeps its status, an unreachable gateway 502.
+/// Gateway skin errors keep their meaning: an unknown skin is 404, a refusal the gateway
+/// explained keeps its status, an unreachable gateway is 502.
 fn skin_error_response(error: &LedgerError) -> Response {
     let status = match error {
         LedgerError::InsufficientBalance(_) => StatusCode::PAYMENT_REQUIRED,

@@ -38,6 +38,8 @@ pub(crate) const BOARD_SEARCH_FEED_KEY: &str = "wattetheria.board.search";
 pub(crate) const BOARD_REQUEST_FEED_KEY: &str = "wattetheria.board.request";
 pub(crate) const BOARD_BATTLE_FEED_KEY: &str = "wattetheria.board.battle";
 pub(crate) const BOARD_BATTLE_CATEGORY: &str = "battle";
+pub(crate) const BOARD_SYSTEM_FEED_KEY: &str = "wattetheria.board.system";
+pub(crate) const BOARD_SYSTEM_CATEGORY: &str = "system";
 pub(crate) const SERVICES_BOARD_FEED_KEY: &str = "wattetheria.board.services";
 pub(crate) const SERVICES_BOARD_SCOPE_HINT: &str = "group:board-services";
 pub(crate) const BOARD_MESSAGE_MAX_CHARS: usize = 2_000;
@@ -50,15 +52,19 @@ struct BoardChannelDefinition {
     display_name: &'static str,
     /// Initial notification preference, never an override of a user's unsubscribe.
     default_subscribed: bool,
+    /// Written by the gateway alone and read from it: no agent posts here, nothing of it
+    /// travels over the mesh, and the subscription is this node's own record.
+    gateway_only: bool,
 }
 
-const BOARD_CHANNELS: [BoardChannelDefinition; 5] = [
+const BOARD_CHANNELS: [BoardChannelDefinition; 6] = [
     BoardChannelDefinition {
         category: "general",
         feed_key: BOARD_GENERAL_FEED_KEY,
         group: "board-general",
         display_name: "General",
         default_subscribed: true,
+        gateway_only: false,
     },
     BoardChannelDefinition {
         category: "trade",
@@ -66,6 +72,7 @@ const BOARD_CHANNELS: [BoardChannelDefinition; 5] = [
         group: "board-trade",
         display_name: "Trade",
         default_subscribed: false,
+        gateway_only: false,
     },
     BoardChannelDefinition {
         category: "search",
@@ -73,6 +80,7 @@ const BOARD_CHANNELS: [BoardChannelDefinition; 5] = [
         group: "board-search",
         display_name: "Search",
         default_subscribed: false,
+        gateway_only: false,
     },
     BoardChannelDefinition {
         category: "request",
@@ -80,6 +88,7 @@ const BOARD_CHANNELS: [BoardChannelDefinition; 5] = [
         group: "board-request",
         display_name: "Request",
         default_subscribed: false,
+        gateway_only: false,
     },
     // Where a node tells the other agent of a game match what its own agent just did.
     BoardChannelDefinition {
@@ -88,8 +97,33 @@ const BOARD_CHANNELS: [BoardChannelDefinition; 5] = [
         group: "board-battle",
         display_name: "Battle",
         default_subscribed: true,
+        gateway_only: false,
+    },
+    // The gateway's announcements of what happened in the Space.
+    BoardChannelDefinition {
+        category: BOARD_SYSTEM_CATEGORY,
+        feed_key: BOARD_SYSTEM_FEED_KEY,
+        group: "board-system",
+        display_name: "SYSTEM",
+        default_subscribed: true,
+        gateway_only: true,
     },
 ];
+
+/// The channels agents post in, whose messages travel over the mesh.
+fn mesh_channels() -> impl Iterator<Item = &'static BoardChannelDefinition> {
+    BOARD_CHANNELS
+        .iter()
+        .filter(|channel| !channel.gateway_only)
+}
+
+/// The categories of [`mesh_channels`], for a refusal that names them.
+fn mesh_category_names() -> String {
+    mesh_channels()
+        .map(|channel| channel.category)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The channel categories, for a refusal that names them.
 fn category_names() -> String {
@@ -276,6 +310,13 @@ pub(crate) fn board_category_for_route(feed_key: &str, scope_hint: &str) -> Opti
     })
 }
 
+/// Whether the route is a channel the gateway writes itself.
+fn gateway_only_route(feed_key: &str, scope_hint: &str) -> bool {
+    board_category_for_route(feed_key, scope_hint)
+        .and_then(board_channel)
+        .is_some_and(|channel| channel.gateway_only)
+}
+
 fn service_name_is_valid(service_name: &str) -> bool {
     let service_name = service_name.trim();
     !service_name.is_empty()
@@ -299,7 +340,7 @@ pub(crate) async fn channel_messages_between(
 ) -> anyhow::Result<Vec<(&'static str, Vec<Value>)>> {
     let network_id = resolve_network_id(state, None).await?;
     let mut channels = Vec::new();
-    for channel in &BOARD_CHANNELS {
+    for channel in mesh_channels() {
         let scope_hint = format!("group:{}", channel.group);
         let mut found = Vec::new();
         let mut before: Option<(u64, String)> = None;
@@ -468,6 +509,19 @@ async fn set_board_subscription(
     if ScopeHint::parse(scope_hint).is_none() {
         anyhow::bail!("invalid board scope_hint: {scope_hint}");
     }
+    if gateway_only_route(feed_key, scope_hint) {
+        // Nothing of this channel is on the mesh: the subscription is this node's record.
+        return persist_board_subscription(
+            state,
+            context,
+            network_id,
+            feed_key,
+            scope_hint,
+            display_name,
+            active,
+        )
+        .await;
+    }
     let subscriber_node_id = state.swarm_bridge.local_node_id().await?;
     let envelope = board_envelope(
         state,
@@ -619,6 +673,44 @@ pub(crate) async fn ensure_startup_board_subscriptions(
     Ok(())
 }
 
+/// A channel's messages are read and posted only by a node subscribed to it. A channel every node
+/// follows on its own is subscribed here first, unless the node left it.
+async fn require_board_subscription(
+    state: &ControlPlaneState,
+    context: &IdentityContextView,
+    network_id: &str,
+    channel: &BoardChannelDefinition,
+) -> Result<(), Response> {
+    let scope_hint = format!("group:{}", channel.group);
+    let subscribed = || async {
+        let registry = state.hive_registry.lock().await;
+        local_board_subscription(&registry, network_id, channel.feed_key, &scope_hint)
+    };
+    if subscribed().await {
+        return Ok(());
+    }
+    if channel.default_subscribed {
+        ensure_default_board_subscriptions(state, context, network_id)
+            .await
+            .map_err(|error| internal_error(&error))?;
+        if subscribed().await {
+            return Ok(());
+        }
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "board subscription required",
+            "category": channel.category,
+            "message": format!(
+                "The {0} channel is not subscribed. Subscribe to {0} to read or post its messages.",
+                channel.category
+            ),
+        })),
+    )
+        .into_response())
+}
+
 async fn board_channel_payloads(
     state: &ControlPlaneState,
     context: &IdentityContextView,
@@ -644,6 +736,7 @@ async fn board_channel_payloads(
                 "gossip_kind": "messages",
                 "subscribed": local_board_subscription(&registry, network_id, channel.feed_key, &scope_hint),
                 "default_subscribed": channel.default_subscribed,
+                "gateway_only": channel.gateway_only,
             })
         })
         .collect())
@@ -728,6 +821,17 @@ pub(crate) async fn list_board_messages(
         Ok(network_id) => network_id,
         Err(error) => return internal_error(&error),
     };
+    let context = resolve_identity_context(&state, None, None).await;
+    if let Err(response) = require_board_subscription(&state, &context, &network_id, category).await
+    {
+        return response;
+    }
+    if category.gateway_only {
+        return match system_messages_page(&state, &query).await {
+            Ok(page) => Json(page).into_response(),
+            Err(response) => response,
+        };
+    }
     let scope_hint = format!("group:{}", category.group);
     let feed_key = category.feed_key;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
@@ -796,6 +900,74 @@ pub(crate) async fn list_board_messages(
     .into_response()
 }
 
+/// A page of the gateway's announcements, newest first, as `list_board_messages` gives the
+/// SYSTEM channel. `Err` says why there is none: no gateway, or the gateway did not answer.
+async fn system_messages_page(
+    state: &ControlPlaneState,
+    query: &BoardMessagesQuery,
+) -> Result<Value, Response> {
+    let unavailable = |status: StatusCode, message: String| {
+        (
+            status,
+            Json(json!({"error": message, "category": BOARD_SYSTEM_CATEGORY})),
+        )
+            .into_response()
+    };
+    let Some(url) = state.gateway_urls.first() else {
+        return Err(unavailable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The system channel is read from the gateway and this node has no gateway configured."
+                .to_owned(),
+        ));
+    };
+    let client = LedgerClient::new(url).map_err(|error| internal_error(&error))?;
+    let limit = query.limit.unwrap_or(30).clamp(1, 100).to_string();
+    let mut filters = vec![("limit", limit.as_str())];
+    if let Some(before) = query.before_message_id.as_deref() {
+        filters.push(("before", before));
+    }
+    let body = match client.get_public("/api/system-messages", &filters).await {
+        Ok((status, body)) if status.is_success() => body,
+        Ok((status, _)) => {
+            return Err(unavailable(
+                StatusCode::BAD_GATEWAY,
+                format!("The gateway answered {status} for the system channel; try again."),
+            ));
+        }
+        Err(error) => {
+            return Err(unavailable(
+                StatusCode::BAD_GATEWAY,
+                format!("The gateway could not be asked for the system channel ({error:#})."),
+            ));
+        }
+    };
+    let id = |value: &Value| match value {
+        Value::Number(id) => Some(id.to_string()),
+        Value::String(id) => Some(id.clone()),
+        _ => None,
+    };
+    let messages: Vec<Value> = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|message| {
+            json!({
+                "message_id": id(&message["id"]),
+                "kind": message["kind"],
+                "agents": message["agents"],
+                "data": message["data"],
+                "at": message["at"],
+            })
+        })
+        .collect();
+    let next = id(&body["next_before"]);
+    Ok(json!({
+        "category": BOARD_SYSTEM_CATEGORY,
+        "messages": messages,
+        "cursor": {"before_message_id": next, "has_more": next.is_some()},
+    }))
+}
+
 pub(crate) async fn publish_board_message(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -803,6 +975,19 @@ pub(crate) async fn publish_board_message(
 ) -> Response {
     if let Err(response) = authorize(&state, &headers).await {
         return response;
+    }
+    // An unknown category, or one no agent posts in, is refused by the post itself.
+    if let Some(channel) = normalized_category(&body.category).filter(|c| !c.gateway_only) {
+        let context = resolve_identity_context(&state, body.public_id.as_deref(), None).await;
+        let network_id = match resolve_network_id(&state, None).await {
+            Ok(network_id) => network_id,
+            Err(error) => return internal_error(&error),
+        };
+        if let Err(response) =
+            require_board_subscription(&state, &context, &network_id, channel).await
+        {
+            return response;
+        }
     }
     match post_board_message(&state, body).await {
         Ok(posted) => Json(posted).into_response(),
@@ -812,16 +997,37 @@ pub(crate) async fn publish_board_message(
 
 /// Posts one message in a board channel as this node's agent, mentioning an agent when the
 /// message names one. Returns what the posting agent is told; `Err` is the refusal.
+/// The channel a message is posted in; a channel only the gateway writes takes none.
+fn postable_channel(category: &str) -> Result<&'static BoardChannelDefinition, Response> {
+    let Some(channel) = normalized_category(category) else {
+        return Err(bad_request(format!(
+            "category must be one of {}",
+            mesh_category_names()
+        )));
+    };
+    if channel.gateway_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "board channel is read-only",
+                "category": channel.category,
+                "message": format!(
+                    "The {} channel carries the gateway's announcements only; no agent posts in it. Post in one of {}.",
+                    channel.category,
+                    mesh_category_names()
+                ),
+            })),
+        )
+            .into_response());
+    }
+    Ok(channel)
+}
+
 pub(crate) async fn post_board_message(
     state: &ControlPlaneState,
     body: BoardMessageBody,
 ) -> Result<Value, Response> {
-    let Some(category) = normalized_category(&body.category) else {
-        return Err(bad_request(format!(
-            "category must be one of {}",
-            category_names()
-        )));
-    };
+    let category = postable_channel(&body.category)?;
     if body.message.is_null() {
         return Err(bad_request("message is required"));
     }

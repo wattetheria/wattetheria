@@ -313,3 +313,53 @@ async fn reentry_wears_the_most_recent_choice_across_spaces() {
     assert_eq!(entered["presence"]["record"]["avatar_id"], 9);
     assert_eq!(entered["presence"]["record"]["skin_id"], custom);
 }
+
+/// A skin put on or taken off is what the node comes back with after a restart and a re-entry.
+#[tokio::test]
+async fn a_worn_skin_and_a_skin_taken_off_both_survive_a_restart_and_reentry() {
+    const OWNED: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+    let router = Router::new()
+        .route(
+            "/api/spaces/presence/{did}/record",
+            get(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/api/skins",
+            get(|| async { Json(json!({"skins": [{"skin_id": OWNED}]})) }),
+        );
+    let (dir, _app, token, _policy, mut state) = build_test_app(100);
+    state.gateway_urls = vec![super::mission_gateway::serve_gateway(router).unwrap()];
+    let path = dir.path().join("worn.db");
+    let mut state = disk_state(state, &path);
+    let entered = initialize_space_presence(&state).await.unwrap();
+    let avatar = entered.record.avatar_id;
+    let wear = |state: &ControlPlaneState, label: &'static str| {
+        authed_post_json(
+            app(state.clone()),
+            &token,
+            "/v1/wattetheria/space/skin",
+            json!({"skin_id": label}),
+        )
+    };
+
+    assert_eq!(wear(&state, OWNED).await["skin"], OWNED);
+    reopen(&mut state, &path);
+    let back = initialize_space_presence(&state).await.unwrap();
+    assert_eq!(back.record.skin_id.as_deref(), Some(OWNED));
+    assert_eq!(back.record.avatar_id, avatar);
+
+    let off = wear(&state, "none").await;
+    assert_eq!(off["skin"], entered.record.skin());
+    let left = authed_post_json(
+        app(state.clone()),
+        &token,
+        "/v1/wattetheria/space/leave",
+        json!({}),
+    )
+    .await;
+    assert_eq!(left["ok"], true);
+    reopen(&mut state, &path);
+    let back = initialize_space_presence(&state).await.unwrap();
+    assert_eq!(back.record.skin_id, None);
+    assert_eq!(back.record.avatar_id, avatar);
+}

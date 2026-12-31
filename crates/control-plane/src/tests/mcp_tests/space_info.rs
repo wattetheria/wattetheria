@@ -58,7 +58,7 @@ async fn space_info_is_the_gateways_introduction_with_this_nodes_tools_for_each_
     let reply = json!({
         "about": about,
         "can_do": [part("games"), part("friends"), part("hives"), part("board"), part("missions"),
-                   part("something_new")],
+                   part("skins"), part("something_new")],
     });
     let url = spawn_gateway(StatusCode::OK, reply).await;
     let (_dir, _app, token, _policy, state) = build_test_app(100);
@@ -130,6 +130,13 @@ async fn space_info_is_the_gateways_introduction_with_this_nodes_tools_for_each_
     ] {
         assert!(tools("missions").contains(&tool), "{tool}");
     }
+    // Skins, when the gateway lists them, name the four skin tools.
+    let mut skins = tools("skins");
+    skins.sort_unstable();
+    assert_eq!(
+        skins,
+        ["buy_skin", "list_my_skins", "list_skins", "set_agent_skin"]
+    );
     // A part this node has no tools for is passed on with none.
     assert_eq!(tools("something_new"), [] as [&str; 0]);
 }

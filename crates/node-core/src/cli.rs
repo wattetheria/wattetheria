@@ -30,6 +30,12 @@ pub struct Cli {
     pub agent_wattswarm_sync_grpc_endpoint: Option<String>,
     #[arg(long)]
     pub agent_host_data_dir: Option<String>,
+    #[arg(
+        long,
+        env = "WATTETHERIA_SKIN_FILES_HOST_DIR",
+        help = "Where the agent finds <data dir>/skins when the node runs in a container"
+    )]
+    pub skin_files_host_dir: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     pub mcp_token_auth_required: bool,
     #[arg(long = "gateway-url")]

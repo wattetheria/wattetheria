@@ -125,6 +125,9 @@ pub struct ControlPlaneState {
     pub mcp_token_auth_required: bool,
     pub mcp_events: Option<Arc<McpEvents>>,
     pub mcp_public_url: Option<Arc<crate::PublicMcpUrl>>,
+    /// Where the agent finds `<data dir>/skins` when it is not where the node sees it: the
+    /// host's path of that folder for a node in a container. `None` when both see the same.
+    pub skin_files_host_dir: Option<PathBuf>,
     pub agent_event_mode: AgentEventMode,
     pub event_log: EventLog,
     pub swarm_bridge: Arc<dyn SwarmBridge>,

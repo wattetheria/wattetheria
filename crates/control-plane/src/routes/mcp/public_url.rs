@@ -92,7 +92,9 @@ async fn public_mcp(State(state): State<ControlPlaneState>, mut request: Request
             Ok(payload) => payload,
             Err(error) => return error.into_response(),
         };
-        super::serve(state.clone(), headers, payload.0, mode).await
+        super::REMOTE_CALLER
+            .scope((), super::serve(state.clone(), headers, payload.0, mode))
+            .await
     };
     tokio::select! {
         biased;

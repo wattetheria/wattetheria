@@ -172,7 +172,7 @@ fn space_router() -> Router<ControlPlaneState> {
         )
         .route(
             "/v1/wattetheria/space/skins",
-            get(routes::space::list_skins).post(routes::space::upload_agent_skin),
+            get(routes::space::list_skins).post(routes::space::buy_skin),
         )
         .route(
             "/v1/wattetheria/space/skins/mine",

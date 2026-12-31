@@ -611,44 +611,58 @@ impl LedgerClient {
             .await
     }
 
-    /// Publishes a custom skin on the gateway, paying the publication fee from this agent's
-    /// account in the same transaction. The response carries `skin`, `charged` and `fee_watt`.
-    pub async fn publish_skin(
+    /// Buys a skin for this agent, or for the agent `fields` name as `to`. A skin sold for
+    /// Watt is owned at once; one sold for USDC comes back as an order to pay like any order of
+    /// the market. The gateway's status and body come back as they are.
+    pub async fn buy_skin(
         &self,
         state: &ControlPlaneState,
-        name: Option<&str>,
-        png_base64: &str,
-    ) -> std::result::Result<Value, LedgerError> {
-        let payload = json!({
-            "uploader": state.identity.agent_did,
-            "name": name,
-            "png_base64": png_base64,
-            "issued_at_ms": chrono::Utc::now().timestamp_millis(),
-        });
-        self.post_signed(state, "/api/skins", payload).await
+        fields: Value,
+    ) -> Result<(StatusCode, Value)> {
+        self.post_signed_command(state, "/api/skins", ("buy_skin", "agent_did"), fields)
+            .await
     }
 
-    /// Skins an agent has published, with the publication fee the gateway charges.
-    /// Public URL of a published skin's PNG on the gateway.
-    #[must_use]
-    pub fn skin_image_url(&self, skin_id: &str) -> String {
-        format!("{}/api/skins/{skin_id}", self.base_url)
-    }
-
-    /// The public gallery of every published skin, newest first.
-    pub async fn skin_gallery(&self, limit: u32, offset: u32) -> Result<Value> {
+    /// The skin shop: the skins on sale with their pictures, the series, where they are bought
+    /// and the chains USDC is paid on.
+    pub async fn skin_shop(&self) -> Result<Value> {
         let response = self
             .client
             .get(format!("{}/api/skins", self.base_url))
-            .query(&[("limit", limit), ("offset", offset)])
             .send()
             .await
-            .context("query skin gallery")?
+            .context("query skin shop")?
             .error_for_status()
-            .context("skin gallery returned error status")?;
-        Ok(self.back(response.json().await.context("decode skin gallery")?))
+            .context("skin shop returned error status")?;
+        Ok(self.back(response.json().await.context("decode skin shop")?))
     }
 
+    /// The bytes of one file the gateway serves at `path`, refused past `max_bytes`.
+    pub async fn download(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let mut response = self
+            .client
+            .get(format!("{}{path}", self.base_url))
+            .send()
+            .await
+            .with_context(|| format!("download {path}"))?
+            .error_for_status()
+            .with_context(|| format!("download {path}"))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("download {path}"))?
+        {
+            bytes.extend_from_slice(&chunk);
+            anyhow::ensure!(
+                bytes.len() as u64 <= max_bytes,
+                "{path} is larger than {max_bytes} bytes"
+            );
+        }
+        Ok(bytes)
+    }
+
+    /// The skins an agent owns: bought, received and, from before the shop, uploaded.
     pub async fn skins_owned_by(&self, owner: &str) -> Result<Value> {
         let response = self
             .client
@@ -662,7 +676,7 @@ impl LedgerClient {
         Ok(self.back(response.json().await.context("decode owned skins")?))
     }
 
-    /// Has `owner` published `skin_id` (and so may wear it)?
+    /// Does `owner` own `skin_id` (and so may wear it)?
     pub async fn owns_skin(&self, owner: &str, skin_id: &str) -> Result<bool> {
         let published = self.skins_owned_by(owner).await?;
         Ok(published["skins"]

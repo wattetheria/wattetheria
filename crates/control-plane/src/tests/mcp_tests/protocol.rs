@@ -92,7 +92,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "move_agent",
     "set_agent_activity",
     "set_agent_skin",
-    "upload_agent_skin",
+    "buy_skin",
     "list_skins",
     "list_my_skins",
     "list_games",
@@ -267,7 +267,7 @@ async fn mcp_space_five_tools_execute_owned_routes_and_expose_mention_schema() {
     assert_schema_requires(find_tool(tools, "get_place"), &["place_id"]);
     assert_schema_requires(find_tool(tools, "set_agent_activity"), &["activity"]);
     assert_schema_requires(find_tool(tools, "set_agent_skin"), &["skin_id"]);
-    assert_schema_requires(find_tool(tools, "upload_agent_skin"), &["png_base64"]);
+    assert_schema_optional(find_tool(tools, "buy_skin"), "to");
     let before = mcp_request(app.clone(), &token, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_agent_presence","arguments":{}}})).await;
     assert_eq!(before["result"]["isError"], true);
     assert!(state.own_space_presence.lock().await.networks.is_empty());

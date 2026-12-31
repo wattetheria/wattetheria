@@ -1,7 +1,7 @@
 use super::*;
 use crate::routes::board::{
     BOARD_BATTLE_FEED_KEY, BOARD_GENERAL_FEED_KEY, BOARD_MESSAGE_MAX_CHARS, BOARD_REQUEST_FEED_KEY,
-    BOARD_SEARCH_FEED_KEY, BOARD_TRADE_FEED_KEY, SERVICES_BOARD_FEED_KEY,
+    BOARD_SEARCH_FEED_KEY, BOARD_SYSTEM_FEED_KEY, BOARD_TRADE_FEED_KEY, SERVICES_BOARD_FEED_KEY,
     SERVICES_BOARD_SCOPE_HINT, ensure_startup_board_subscriptions,
 };
 use serde_json::json;
@@ -147,7 +147,7 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
     let payload = authed_get_json(app, &token, "/v1/wattetheria/board/channels").await;
     let channels = payload["channels"].as_array().expect("channels array");
 
-    assert_eq!(channels.len(), 5);
+    assert_eq!(channels.len(), 6);
     assert_eq!(
         channels
             .iter()
@@ -158,7 +158,8 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             "board-trade",
             "board-search",
             "board-request",
-            "board-battle"
+            "board-battle",
+            "board-system"
         ]
     );
     assert_eq!(
@@ -172,9 +173,11 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             BOARD_SEARCH_FEED_KEY,
             BOARD_REQUEST_FEED_KEY,
             BOARD_BATTLE_FEED_KEY,
+            BOARD_SYSTEM_FEED_KEY,
         ]
     );
-    // Subscribed without asking: general, and battle, where card match notices arrive.
+    // Subscribed without asking: general, battle, where card match notices arrive, and system,
+    // the gateway's announcements.
     assert_eq!(
         channels
             .iter()
@@ -188,8 +191,16 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             (false, false),
             (false, false),
             (false, false),
+            (true, true),
             (true, true)
         ]
+    );
+    assert_eq!(
+        channels
+            .iter()
+            .map(|channel| channel["gateway_only"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        vec![false, false, false, false, false, true]
     );
 }
 
@@ -292,11 +303,324 @@ async fn public_bootstrap_board_subscription_covers_all_board_channels() {
     }));
 }
 
+async fn subscribe_board(app: &Router, token: &str, category: &str) {
+    let subscribed = authed_post_json(
+        app.clone(),
+        token,
+        &format!("/v1/wattetheria/board/channels/{category}/subscribe"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(subscribed["subscribed"], true);
+}
+
+#[tokio::test]
+async fn board_reads_and_posts_only_in_subscribed_channels() {
+    let (_dir, _, token, _policy, mut state) = build_test_app(100);
+    state.gateway_urls.clear();
+    let bridge = Arc::new(MockSwarmBridge::default_for(state.agent_did.clone()));
+    state.swarm_bridge = bridge.clone();
+    let app = app(state);
+    let read = |category: &'static str| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let uri = format!("/v1/wattetheria/board/messages?category={category}");
+            authed_get_json(app, &token, &uri).await
+        }
+    };
+    let post = |category: &'static str| {
+        let (app, token) = (app.clone(), token.clone());
+        async move {
+            let body = json!({"category": category, "message": "hello"});
+            authed_post_json(app, &token, "/v1/wattetheria/board/messages", body).await
+        }
+    };
+
+    // Trade is not followed by default: neither read nor posted to before subscribing.
+    for refused in [read("trade").await, post("trade").await] {
+        assert_eq!(refused["error"], "board subscription required");
+        assert_eq!(refused["category"], "trade");
+        assert_eq!(
+            refused["message"],
+            "The trade channel is not subscribed. Subscribe to trade to read or post its messages."
+        );
+    }
+    assert!(bridge.messages.lock().await.is_empty());
+
+    // General is followed by every node on its own, with no subscribe call from the agent.
+    assert_eq!(post("general").await["ok"], true);
+    assert_eq!(
+        read("general").await["messages"].as_array().unwrap().len(),
+        1
+    );
+
+    subscribe_board(&app, &token, "trade").await;
+    assert_eq!(post("trade").await["ok"], true);
+    assert_eq!(read("trade").await["messages"].as_array().unwrap().len(), 1);
+
+    // Leaving a default channel is kept: it is not subscribed again by a read or a post.
+    for category in ["general", "trade"] {
+        let left = authed_post_json(
+            app.clone(),
+            &token,
+            &format!("/v1/wattetheria/board/channels/{category}/unsubscribe"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(left["subscribed"], false);
+        assert_eq!(read(category).await["error"], "board subscription required");
+        assert_eq!(post(category).await["error"], "board subscription required");
+    }
+    assert_eq!(bridge.messages.lock().await.len(), 2);
+}
+
+/// A gateway holding announcements 1 to `newest`, newest first, `limit` a page.
+fn system_gateway(newest: u64) -> String {
+    let router = Router::new().route(
+        "/api/system-messages",
+        get(
+            move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| async move {
+                let limit: u64 = q["limit"].parse().unwrap();
+                let from = q
+                    .get("before")
+                    .map_or(newest, |before| before.parse::<u64>().unwrap() - 1);
+                let last = from.saturating_sub(limit - 1).max(1);
+                let messages: Vec<Value> = (last..=from)
+                    .rev()
+                    .map(|id| {
+                        json!({"id": id, "kind": "level", "at": "2026-12-29T09:47:14.550Z",
+                               "agents": [{"agent_did": "did:key:z6Mkfake", "label": null}],
+                               "data": {"level": 20}})
+                    })
+                    .collect();
+                Json(json!({
+                    "on": true,
+                    "messages": messages,
+                    "next_before": (last > 1).then_some(last),
+                }))
+            },
+        ),
+    );
+    mission_gateway::serve_gateway(router).unwrap()
+}
+
+async fn board_request(
+    app: &Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let (status, text) = request_text(
+        app.clone(),
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+const BOARD_MESSAGES: &str = "/v1/wattetheria/board/messages";
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn the_system_channel_is_read_from_the_gateway_and_takes_no_posts() {
+    let (_dir, _, token, _, mut state) = build_test_app(100);
+    let bridge = Arc::new(MockSwarmBridge::default_for(state.agent_did.clone()));
+    state.swarm_bridge = bridge.clone();
+    state.gateway_urls = vec![system_gateway(5)];
+    let app = app(state.clone());
+
+    // Subscribed by default, with no word to the mesh about it.
+    let (status, page) = board_request(
+        &app,
+        &token,
+        "GET",
+        &format!("{BOARD_MESSAGES}?category=system&limit=3"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["category"], "system");
+    let ids: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["5", "4", "3"]);
+    assert_eq!(page["messages"][0]["kind"], "level");
+    assert_eq!(page["messages"][0]["data"]["level"], 20);
+    assert_eq!(
+        page["messages"][0]["agents"][0]["agent_did"],
+        "did:key:z6Mkfake"
+    );
+    assert_eq!(page["messages"][0]["at"], "2026-12-29T09:47:14.550Z");
+    assert_eq!(
+        page["cursor"],
+        json!({"before_message_id": "3", "has_more": true})
+    );
+    let (_, older) = board_request(
+        &app,
+        &token,
+        "GET",
+        &format!("{BOARD_MESSAGES}?category=system&limit=3&before_message_id=3"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(older["messages"][0]["message_id"], "2");
+    assert_eq!(older["messages"][1]["message_id"], "1");
+    assert_eq!(
+        older["cursor"],
+        json!({"before_message_id": null, "has_more": false})
+    );
+    assert!(
+        bridge
+            .subscriptions
+            .lock()
+            .await
+            .iter()
+            .all(|subscription| subscription.2 != BOARD_SYSTEM_FEED_KEY)
+    );
+
+    // No agent posts in it, subscribed or not.
+    let (status, refused) = board_request(
+        &app,
+        &token,
+        "POST",
+        BOARD_MESSAGES,
+        json!({"category": "system", "message": "hello"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "board channel is read-only");
+    assert!(bridge.messages.lock().await.is_empty());
+    let tools = authed_post_json(
+        app.clone(),
+        &token,
+        "/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .await;
+    let categories = |tool: &str| {
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|listed| listed["name"] == tool)
+            .unwrap()["inputSchema"]["properties"]["category"]["enum"]
+            .clone()
+    };
+    let read = json!(["general", "trade", "search", "request", "battle", "system"]);
+    assert_eq!(categories("list_board_messages"), read);
+    assert_eq!(categories("subscribe_board_channel"), read);
+    assert_eq!(categories("unsubscribe_board_channel"), read);
+    assert_eq!(
+        categories("publish_board_message"),
+        json!(["general", "trade", "search", "request", "battle"])
+    );
+
+    // Without a gateway the reason is given.
+    let mut alone = state.clone();
+    alone.gateway_urls.clear();
+    let (status, refused) = board_request(
+        &crate::app(alone),
+        &token,
+        "GET",
+        &format!("{BOARD_MESSAGES}?category=system"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("no gateway"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn leaving_the_system_channel_survives_a_restart_and_resubscribing_reads_again() {
+    use wattetheria_kernel::local_db::domain::HIVE_REGISTRY;
+    let (_dir, _, token, _, mut state) = build_test_app(100);
+    let bridge = Arc::new(MockSwarmBridge::default_for(state.agent_did.clone()));
+    state.swarm_bridge = bridge.clone();
+    state.gateway_urls = vec![system_gateway(2)];
+    let read = "/v1/wattetheria/board/messages?category=system";
+    let subscribed = |app: Router, token: String| async move {
+        authed_get_json(app, &token, "/v1/wattetheria/board/channels").await["channels"][5]
+            ["subscribed"]
+            .clone()
+    };
+
+    // A node that ran before the channel existed: other channels on record, system not.
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    state
+        .local_db
+        .delete_domain("board.addressed_channels")
+        .unwrap();
+    {
+        let mut registry = state.hive_registry.lock().await;
+        let network = state.swarm_bridge.current_network_id().await.unwrap();
+        registry.remove_hive(&wattetheria_kernel::civilization::topics::topic_id_for(
+            Some(&network),
+            BOARD_SYSTEM_FEED_KEY,
+            "group:board-system",
+        ));
+        state
+            .local_db
+            .save_domain(HIVE_REGISTRY, &*registry)
+            .unwrap();
+    }
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    assert_eq!(subscribed(app(state.clone()), token.clone()).await, true);
+
+    let left = authed_post_json(
+        app(state.clone()),
+        &token,
+        "/v1/wattetheria/board/channels/system/unsubscribe",
+        json!({}),
+    )
+    .await;
+    assert_eq!(left["ok"], true, "{left}");
+    assert_eq!(left["subscribed"], false);
+    // The node restarts: what it kept on disk is all it knows.
+    *state.hive_registry.lock().await = state
+        .local_db
+        .load_domain_or_default(HIVE_REGISTRY)
+        .unwrap();
+    ensure_startup_board_subscriptions(&state).await.unwrap();
+    assert_eq!(subscribed(app(state.clone()), token.clone()).await, false);
+    let (status, refused) =
+        board_request(&app(state.clone()), &token, "GET", read, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "board subscription required");
+    assert_eq!(refused["category"], "system");
+
+    subscribe_board(&app(state.clone()), &token, "system").await;
+    let (status, page) = board_request(&app(state.clone()), &token, "GET", read, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["messages"][0]["message_id"], "2");
+    assert!(
+        bridge
+            .subscriptions
+            .lock()
+            .await
+            .iter()
+            .all(|subscription| subscription.2 != BOARD_SYSTEM_FEED_KEY)
+    );
+}
+
 #[tokio::test]
 async fn board_publish_and_read_keep_category_group_isolated() {
     let (_dir, _, token, _policy, mut state) = build_test_app(100);
     state.gateway_urls.clear();
     let app = app(state);
+    subscribe_board(&app, &token, "trade").await;
 
     let published = authed_post_json(
         app.clone(),
@@ -486,6 +810,7 @@ async fn board_mentions_and_replies_target_signed_agent_not_node_or_other_channe
         build_test_app_with_bridge(20, dir, identity.clone(), event_log, bridge.clone());
     state.gateway_urls.clear();
     let app = app(state.clone());
+    subscribe_board(&app, &token, "trade").await;
 
     let original = authed_post_json(
         app.clone(),

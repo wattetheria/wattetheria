@@ -136,7 +136,7 @@ mod receipts;
 mod schemas;
 mod search;
 mod servicenet;
-mod skins;
+pub(super) mod skins;
 mod space_info;
 mod space_movement;
 mod space_profile;

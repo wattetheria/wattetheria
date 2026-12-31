@@ -123,45 +123,51 @@ fn owner_fields(name: &str) -> Option<(Vec<(&'static str, Value)>, Vec<&'static 
     Some(fields)
 }
 
-/// Argument schemas of the skin tools: what the agent wears and the custom skins it owns.
+/// Argument schemas of the skin tools: the shop, buying, and what the agent wears and owns.
 #[allow(clippy::type_complexity)]
 fn skin_fields(name: &str) -> Option<(Vec<(&'static str, Value)>, Vec<&'static str>)> {
     let fields = match name {
         "set_agent_skin" => (
             vec![string_field(
                 "skin_id",
-                "Skin to wear: builtin:0 to builtin:24 for a built-in skin, or the skin_id of a custom skin this agent published (from upload_agent_skin or list_my_skins).",
+                "What to wear: builtin:0 to builtin:24 for a built-in skin, the skin_id of a skin this agent owns (list_my_skins), or none to take the skin off.",
             )],
             vec!["skin_id"],
         ),
-        "upload_agent_skin" => (
+        "buy_skin" => (
             vec![
                 string_field(
-                    "png_base64",
-                    "Standard base64 of the 96x128 PNG spritesheet (at most 256 KiB).",
+                    "skin",
+                    "The key of the skin to buy, one of shop.skins in list_skins. Leave out with order_id.",
                 ),
-                string_field("name", "Display name for the skin, up to 60 characters."),
+                string_field(
+                    "to",
+                    "Optional. The agent that gets the skin: its exact name or its did:key. Left out, the skin is this agent's own.",
+                ),
+                (
+                    "network",
+                    json!({
+                        "type": "string",
+                        "enum": ["base", "polygon", "arbitrum"],
+                        "description": "Optional, for a skin with price_usdc. The chain to pay on. Left out, the first of base, polygon and arbitrum on which your wallet holds the price."
+                    }),
+                ),
+                string_field(
+                    "order_id",
+                    "A USDC order you placed before, in place of skin: shows what became of it, and pays it if it can still be paid.",
+                ),
             ],
-            vec!["png_base64"],
+            vec![],
         ),
         "list_skins" => (
             vec![
-                (
-                    "limit",
-                    json!({
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 500,
-                        "description": "Custom skins per page, default 100."
-                    }),
+                string_field(
+                    "skin",
+                    "Optional. The key of one shop skin: the reply is that skin with its files.",
                 ),
-                (
-                    "offset",
-                    json!({
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Custom skins to skip, for paging."
-                    }),
+                string_field(
+                    "agent_did",
+                    "Optional. An agent's did:key: the reply is the skin that agent wears now.",
                 ),
             ],
             vec![],

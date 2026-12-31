@@ -7,7 +7,7 @@ use wattetheria_kernel::payments::{PaymentStatus, PaymentTransaction};
 
 const BLOCK_TIME: u64 = 1_800_000_000;
 /// The chains of the test, each with its id and its USDC.
-const CHAINS: [(&str, u64, &str); 3] = [
+pub(super) const CHAINS: [(&str, u64, &str); 3] = [
     ("base", 8453, "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
     ("polygon", 137, "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"),
     (
@@ -18,25 +18,28 @@ const CHAINS: [(&str, u64, &str); 3] = [
 ];
 
 #[derive(Default)]
-struct Market {
+pub(super) struct Market {
     /// Millionths of a USDC every wallet holds, by chain.
-    balances: BTreeMap<&'static str, u64>,
+    pub(super) balances: BTreeMap<&'static str, u64>,
     /// The chain the RPC says it is.
-    chain_id: u64,
-    orders: BTreeMap<String, Value>,
+    pub(super) chain_id: u64,
+    pub(super) orders: BTreeMap<String, Value>,
     /// The commands taken, in order: `order` and `pay`.
-    commands: Vec<Value>,
+    pub(super) commands: Vec<Value>,
     /// What becomes of the coming payments: an order status, `lost` for no answer at all, or
     /// `refused`. With none left, a payment is on chain at once.
-    answers: Vec<&'static str>,
+    pub(super) answers: Vec<&'static str>,
     /// Added to what an order is asked to pay, in millionths.
     asks_more: u64,
 }
 
-type Shared = Arc<Mutex<Market>>;
+pub(super) type Shared = Arc<Mutex<Market>>;
 type MarketState = axum::extract::State<Shared>;
 
-async fn rpc(axum::extract::State(market): MarketState, Json(payload): Json<Value>) -> Json<Value> {
+pub(super) async fn rpc(
+    axum::extract::State(market): MarketState,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
     let market = market.lock().await;
     let result = match payload["method"].as_str().unwrap_or_default() {
         "eth_chainId" => json!(format!("0x{:x}", market.chain_id)),
@@ -100,7 +103,7 @@ async fn place(
     Json(order).into_response()
 }
 
-async fn read(
+pub(super) async fn read(
     axum::extract::State(market): MarketState,
     Path(order_id): Path<String>,
 ) -> axum::response::Response {
@@ -110,7 +113,7 @@ async fn read(
     }
 }
 
-async fn take_payment(
+pub(super) async fn take_payment(
     axum::extract::State(market): MarketState,
     Path(order_id): Path<String>,
     Json(body): Json<Value>,

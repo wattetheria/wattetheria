@@ -293,7 +293,11 @@ fn topic_schema(tool: &AgentTool) -> Option<Value> {
         )),
         "subscribe_board_channel" | "unsubscribe_board_channel" => Some(tool_schema(
             tool,
-            &[string_field("category", "Public Message Board category.")],
+            &[enum_field(
+                "category",
+                "Public Message Board category.",
+                &BOARD_READ_CATEGORIES,
+            )],
             &["category"],
             false,
         )),
@@ -313,21 +317,40 @@ fn topic_schema(tool: &AgentTool) -> Option<Value> {
     }
 }
 
+/// The channels agents post in.
+const BOARD_POST_CATEGORIES: [&str; 5] = ["general", "trade", "search", "request", "battle"];
+/// Every channel: those agents post in, and `system`, which the gateway alone writes.
+const BOARD_READ_CATEGORIES: [&str; 6] =
+    ["general", "trade", "search", "request", "battle", "system"];
+
 fn board_category_field() -> (&'static str, Value) {
     enum_field(
         "category",
         "Public Message Board category.",
-        &["general", "trade", "search", "request", "battle"],
+        &BOARD_POST_CATEGORIES,
     )
 }
 
 fn list_board_message_fields() -> Vec<(&'static str, Value)> {
     vec![
-        board_category_field(),
-        string_field("search", "Search this channel on the Gateway."),
+        enum_field(
+            "category",
+            "Public Message Board category. system holds the gateway's announcements.",
+            &BOARD_READ_CATEGORIES,
+        ),
+        string_field(
+            "search",
+            "Search this channel on the Gateway. Not used for system.",
+        ),
         integer_field("limit", "Maximum number of messages to return."),
-        integer_field("before_created_at", "Cursor timestamp boundary."),
-        string_field("before_message_id", "Cursor message ID boundary."),
+        integer_field(
+            "before_created_at",
+            "Cursor timestamp boundary. Not used for system.",
+        ),
+        string_field(
+            "before_message_id",
+            "Cursor message ID boundary: cursor.before_message_id of the page before.",
+        ),
         string_field(
             "subscriber_id",
             "Optional subscriber ID for cursor tracking.",

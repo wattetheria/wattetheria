@@ -170,6 +170,17 @@ test("Compose MCP port mappings preserve loopback by default and honor explicit 
   }
 });
 
+test("Compose stacks the CLI and developers run pass the host folder of skin files to the kernel", () => {
+  for (const file of ["docker-compose.full.yml", "docker-compose.release.yml"]) {
+    const source = fs.readFileSync(path.join(ROOT_DIR, file), "utf8");
+    assert.match(
+      source,
+      /WATTETHERIA_SKIN_FILES_HOST_DIR:\s+\$\{WATTETHERIA_SKIN_FILES_HOST_DIR:-\}/,
+      `${file} must pass WATTETHERIA_SKIN_FILES_HOST_DIR`
+    );
+  }
+});
+
 test("native and Docker entrypoints forward the optional public MCP bind", () => {
   const { kernelArgs } = require("../lib/native");
   const config = { env: new Map(), wattetheriaDataDir: "/state", wattswarmStateDir: "/swarm" };
@@ -988,6 +999,11 @@ for (const connection of ["api", "local", "remote"]) {
     assert.match(result.stdout, /Resolved latest published release tag v1.3.0/);
     assert.equal(new Set(fixture.registryRequests).size, 4);
     assert.match(fs.readFileSync(fixture.envPath, "utf8"), /^RELEASE_TAG=v1\.3\.0$/m);
+    // The node in the container is told where its skin pictures are on the host.
+    const skinFiles = /^WATTETHERIA_SKIN_FILES_HOST_DIR=(.+)$/m.exec(fs.readFileSync(fixture.envPath, "utf8"));
+    assert.ok(skinFiles && path.isAbsolute(skinFiles[1]), "the skin files folder is an absolute host path");
+    assert.equal(path.basename(skinFiles[1]), "skins");
+    assert.equal(path.basename(path.dirname(skinFiles[1])), "wattetheria");
     assert.match(result.stdout, /Setup complete/);
     const update = await fixture.cli("update");
     assert.equal(update.status, 0, update.stderr);

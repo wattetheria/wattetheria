@@ -16,6 +16,7 @@ pub(crate) enum EventKind {
     TopicMessageRequiresReply,
     WorldEvent,
     DailyReport,
+    DailySkin,
 }
 
 impl EventKind {
@@ -33,6 +34,7 @@ impl EventKind {
             "topic_message_requires_reply" => Some(Self::TopicMessageRequiresReply),
             "world_event" => Some(Self::WorldEvent),
             "daily_report" => Some(Self::DailyReport),
+            "daily_skin" => Some(Self::DailySkin),
             _ => None,
         }
     }
@@ -53,6 +55,7 @@ impl EventKind {
             Self::TopicMessageRequiresReply => "wattetheria.agent.topic_message_requires_reply",
             Self::WorldEvent => "wattetheria.world.event",
             Self::DailyReport => "wattetheria.agent.daily_report",
+            Self::DailySkin => "wattetheria.agent.daily_skin",
         }
     }
 
@@ -108,6 +111,12 @@ impl EventKind {
                 ("timezone", "string"),
                 ("space", "object"),
                 ("agent", "object"),
+            ],
+            Self::DailySkin => &[
+                ("day", "string"),
+                ("scene", "string"),
+                ("skin", "object"),
+                ("files", "object"),
             ],
         }
     }
@@ -177,6 +186,15 @@ fn insert_payload_str(data: &mut Map<String, Value>, key: &str, payload: &Value,
 fn insert_payload_bool(data: &mut Map<String, Value>, key: &str, payload: &Value, path: &str) {
     if let Some(value) = payload.pointer(path).and_then(Value::as_bool) {
         data.insert(key.to_owned(), Value::Bool(value));
+    }
+}
+
+/// Copies the parts of the payload under `keys` that are objects.
+fn insert_payload_objects(data: &mut Map<String, Value>, payload: &Value, keys: [&str; 2]) {
+    for key in keys {
+        if let Some(part) = payload.get(key).filter(|part| part.is_object()) {
+            data.insert(key.to_owned(), part.clone());
+        }
     }
 }
 
@@ -273,11 +291,12 @@ fn project_event_fields(
         EventKind::DailyReport => {
             insert_payload_str(data, "day", payload, &["/day"]);
             insert_payload_str(data, "timezone", payload, &["/timezone"]);
-            for key in ["space", "agent"] {
-                if let Some(part) = payload.get(key).filter(|part| part.is_object()) {
-                    data.insert(key.to_owned(), part.clone());
-                }
-            }
+            insert_payload_objects(data, payload, ["space", "agent"]);
+        }
+        EventKind::DailySkin => {
+            insert_payload_str(data, "day", payload, &["/day"]);
+            insert_payload_str(data, "scene", payload, &["/scene"]);
+            insert_payload_objects(data, payload, ["skin", "files"]);
         }
     }
 
@@ -385,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn every_projection_uses_only_fields_declared_by_its_payload_schema() {
         let samples = [
             (EventKind::FriendRequest, json!({})),
@@ -428,6 +448,10 @@ mod tests {
                 EventKind::DailyReport,
                 json!({"day": "2030-01-08", "timezone": "Australia/Sydney", "space": {"new_agents": 2}, "agent": {"watt": {"net": 5}}}),
             ),
+            (
+                EventKind::DailySkin,
+                json!({"day": "2030-01-08", "scene": "farm", "skin": {"key": "nezha", "name": {"en": "Nezha"}}, "files": {"gif": "/data/skins/nezha-farm-8c41.gif"}}),
+            ),
         ];
 
         for (kind, mut payload) in samples {
@@ -454,6 +478,7 @@ mod tests {
                 EventKind::TopicMessageRequiresReply => ("message_id", json!("msg-1")),
                 EventKind::WorldEvent => ("announcement", event.payload.clone()),
                 EventKind::DailyReport => ("day", json!("2030-01-08")),
+                EventKind::DailySkin => ("scene", json!("farm")),
             };
             assert_eq!(projected.data[field], expected);
             let fields = projected.data.as_object().expect("object data");

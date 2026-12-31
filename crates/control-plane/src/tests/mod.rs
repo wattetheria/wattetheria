@@ -416,6 +416,7 @@ fn build_test_state_with_bridge(
         mcp_token_auth_required: false,
         mcp_events: None,
         mcp_public_url: None,
+        skin_files_host_dir: None,
         agent_event_mode: crate::mcp_events::AgentEventMode::ApiRuntime,
         event_log,
         swarm_bridge,
