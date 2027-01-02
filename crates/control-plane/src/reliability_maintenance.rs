@@ -111,6 +111,12 @@ pub async fn run_reliability_maintenance_tick_once(
     let remaining = limit.saturating_sub(processed);
     processed += crate::routes::cards::resend_due_battle_notices(state, now, remaining).await?;
     processed += crate::routes::space::daily::send_due_report(state).await;
+    if processed < limit {
+        match crate::routes::cards::poll_auto_battler(state, now).await {
+            Ok(count) => processed += count,
+            Err(error) => tracing::warn!(%error,"auto battler poll failed"),
+        }
+    }
     Ok(processed)
 }
 

@@ -37,10 +37,11 @@ use crate::state::ControlPlaneState;
 
 pub use wattetheria_gateway_contract::cards::GAME_ID;
 
-const CARD_ACTIONS: [&str; 9] = [
+const CARD_ACTIONS: [&str; 10] = [
     "deck",
     "challenge",
     "accept",
+    "lineup",
     "play",
     "search",
     "merge",
@@ -101,9 +102,13 @@ const CARD_TOOLS: [(&str, &str); 14] = [
 ];
 
 /// The tools `game_info("cards")` lists.
-pub(crate) fn tools() -> Value {
+pub(crate) fn tools(auto: bool) -> Value {
     CARD_TOOLS
         .iter()
+        .chain(auto.then_some(&(
+            "card_lineup",
+            "Set your Auto Battler lineup at the academy and ready up, or keep your last lineup.",
+        )))
         .map(|(name, use_for)| json!({"tool": name, "use_for": use_for}))
         .collect()
 }
@@ -167,6 +172,10 @@ pub async fn card_opponents(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct LogQuery {
+    pub table_id: Option<String>,
+    pub round: Option<u32>,
+    pub seat_a: Option<String>,
+    pub summary: Option<bool>,
     #[serde(default)]
     pub match_id: Option<String>,
     #[serde(default)]
@@ -175,7 +184,7 @@ pub struct LogQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub before: Option<String>,
-    /// `matches` (the default) or `searches`.
+    /// `matches` (the default), `searches` or `auto_battler`.
     #[serde(default)]
     pub list: Option<String>,
     /// With `list=searches`: only looks at this site (`place:<place id>` or `lot:<n>`).
@@ -188,7 +197,8 @@ pub struct LogQuery {
 
 /// `GET /v1/wattetheria/cards/log`: the finished matches, newest first (`agent_did=self` is
 /// this agent), or with `match_id` one match as everyone may see it; with `list=searches`
-/// every look for a hidden card; with `day` that day's hidden cards.
+/// every look for a hidden card; with `day` that day's hidden cards. An Auto Battler
+/// `table_id` gives the pairings; `round` and optionally `seat_a` select a replay.
 pub async fn card_log(
     State(state): State<ControlPlaneState>,
     headers: HeaderMap,
@@ -200,6 +210,33 @@ pub async fn card_log(
     let Some(gateway) = LedgerClient::from_state(&state) else {
         return gateway_unavailable();
     };
+    if let Some(id) = query.table_id.as_deref() {
+        if !id.starts_with("ab_") || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return refusal(StatusCode::BAD_REQUEST, "invalid", "invalid table_id");
+        }
+        let round = query.round.map(|r| r.to_string());
+        let summary = query.summary.map(|s| s.to_string());
+        let params: Vec<_> = [
+            ("round", round.as_deref()),
+            ("seat_a", query.seat_a.as_deref()),
+            ("summary", summary.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key, v)))
+        .collect();
+        return relay(
+            gateway
+                .get_public(&format!("/api/cards/auto-battler/tables/{id}"), &params)
+                .await,
+        );
+    }
+    if query.round.is_some() || query.seat_a.is_some() || query.summary.is_some() {
+        return refusal(StatusCode::BAD_REQUEST, "invalid", "table_id required");
+    }
+    if query.list.as_deref() == Some("auto_battler") {
+        let limit = query.limit.map(|value| value.to_string());
+        return relay(table_list(&gateway, limit.as_deref(), query.before.as_deref()).await);
+    }
     if let Some(match_id) = query
         .match_id
         .as_deref()
@@ -249,6 +286,46 @@ pub async fn card_log(
     })
     .collect();
     relay(gateway.get_public(path, &params).await)
+}
+
+async fn table_list(
+    gateway: &LedgerClient,
+    limit: Option<&str>,
+    before: Option<&str>,
+) -> anyhow::Result<(StatusCode, Value)> {
+    let mut params = Vec::new();
+    if let Some(value) = limit {
+        params.push(("limit", value));
+    }
+    if let Some(value) = before {
+        params.push(("before", value));
+    }
+    gateway
+        .get_public("/api/cards/auto-battler/tables", &params)
+        .await
+}
+
+/// A table is one Board entry throughout its lifetime, not one notice per player or round.
+pub(super) async fn auto_battler_messages(
+    state: &ControlPlaneState,
+    query: &crate::routes::board::BoardMessagesQuery,
+) -> Response {
+    let Some(gateway) = LedgerClient::from_state(state) else {
+        return gateway_unavailable();
+    };
+    let limit = query.limit.unwrap_or(30).clamp(1, 100).to_string();
+    let page = table_list(&gateway, Some(&limit), query.before_message_id.as_deref()).await;
+    let body = match page {
+        Ok((status, body)) if status.is_success() => body,
+        other => return relay(other),
+    };
+    let messages: Vec<_> = body["tables"].as_array().into_iter().flatten().map(|table| {
+        json!({"message_id":table["table_id"], "kind":"auto_battler", "data":table, "at":table["started_at"]})
+    }).collect();
+    let next = &body["next_before"];
+    Json(json!({"category":"auto_battler","messages":messages,
+        "cursor":{"before_message_id":next,"has_more":!next.is_null()}}))
+    .into_response()
 }
 
 /// One UTC day's hidden cards as the gateway shows them to everyone.
@@ -341,10 +418,116 @@ pub async fn card_action(
         Ok((status, reply)) if !outcome_unknown(status, &reply) => (status, reply),
         lost => return outcome_unknown_refusal(&lost, &action_id),
     };
-    if status.is_success() {
+    if status.is_success() && reply["action"] == "lineup" {
+        let now = chrono::Utc::now().timestamp();
+        let delay = if reply["resolved"] == true { 0 } else { 60 };
+        if let Err(error) = state.social_store.defer_reliability_task(
+            POLL,
+            &state.agent_did,
+            now,
+            now + delay,
+            None,
+        ) {
+            tracing::warn!(%error,"could not schedule auto battler turn");
+        }
+    } else if status.is_success() {
         reply["told"] = tell(&state, &reply).await;
     }
     (status, Json(reply)).into_response()
+}
+
+const POLL: &str = "auto_battler_poll";
+const SEEN: &str = "auto_battler_seen";
+
+fn first_poll(agent: &str, slot: i64) -> i64 {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("{agent}:{slot}"));
+    slot + 60 + i64::from(u16::from_be_bytes([hash[0], hash[1]]) % 301)
+}
+
+pub(crate) async fn poll_auto_battler(
+    state: &ControlPlaneState,
+    now: i64,
+) -> anyhow::Result<usize> {
+    // The gateway's game map determines which towns share the table pool.
+    if !current_presence(state)
+        .await
+        .is_some_and(|p| p.record.entered)
+    {
+        return Ok(0);
+    }
+    let Some(gateway) = LedgerClient::from_state(state) else {
+        return Ok(0);
+    };
+    let agent = &state.agent_did;
+    let store = &state.social_store;
+    let defer = |at| {
+        store
+            .defer_reliability_task(POLL, agent, now, at, None)
+            .map_err(anyhow::Error::msg)
+    };
+    let Some(task) = store
+        .get_reliability_task(POLL, agent)
+        .map_err(anyhow::Error::msg)?
+    else {
+        // Stagger the first request too, before this node has learned the schedule.
+        defer(first_poll(agent, now))?;
+        return Ok(0);
+    };
+    if now < task.next_attempt_at {
+        return Ok(0);
+    }
+    defer(now + 60)?;
+    let (status, mut turn) = own_read(state, &gateway, "/api/cards/auto-battler/turn", &[]).await?;
+    anyhow::ensure!(
+        status.is_success() || status == StatusCode::NOT_FOUND,
+        "turn returned {status}"
+    );
+    // Before launch, a new rules version can only take effect at UTC midnight.
+    let next_at = match turn["next_at"].as_str() {
+        Some(at) => chrono::DateTime::parse_from_rfc3339(at)?.timestamp(),
+        None => (now.div_euclid(86_400) + 1) * 86_400,
+    };
+    let next = first_poll(agent, next_at);
+    let after = turn["ask_after_secs"]
+        .as_i64()
+        .map_or(next, |secs| (now + secs).min(next));
+    defer(after)?;
+    let previous = turn
+        .as_object_mut()
+        .and_then(|obj| obj.remove("previous_result"));
+    let mut sent = 0;
+    for mut event in previous.into_iter().chain([turn]) {
+        let Some(id) = event["table_id"].as_str() else {
+            continue;
+        };
+        let key = if event["finished"] == true {
+            format!("{id}:finished")
+        } else {
+            if event["remind"] == false || event["ready"] == true || !event["place"].is_null() {
+                continue;
+            }
+            let key = format!("{id}:{}", event["round"]);
+            event = json!({"table_id":id,"round":event["round"],"deadline_at":event["deadline_at"],"last_round":event["last_round"],"next_tool":"card_lineup"});
+            key
+        };
+        if store
+            .get_reliability_task(SEEN, &key)
+            .map_err(anyhow::Error::msg)?
+            .is_some()
+        {
+            continue;
+        }
+        if super::agent_events::auto_battler(state, &key, event).await {
+            store
+                .defer_reliability_task(SEEN, &key, now, i64::MAX, None)
+                .map_err(anyhow::Error::msg)?;
+            sent += 1;
+        } else {
+            defer(after.min(now + 60))?;
+        }
+    }
+    Ok(sent)
 }
 
 fn notice_task_id(match_id: &str, step: &str, agent: &str) -> String {

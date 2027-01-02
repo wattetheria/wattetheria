@@ -549,13 +549,6 @@ async fn supervision_console_page_serves_canonical_surface() {
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("function formatDiagnosticJson(row)"));
-    assert!(body.contains("\"timestamp_sort\""));
-    assert!(body.contains("normalized.startsWith(\"timestamp_\")"));
-    assert!(body.contains("normalized.endsWith(\"_at\")"));
-    assert!(body.contains("function renderDiagnosticJsonDetails(details)"));
-    assert!(body.contains("ontoggle=\"renderDiagnosticJsonDetails(this)\""));
-    assert!(body.contains("Open to render formatted JSON."));
     assert!(body.contains("data-page=\"board\""));
     assert!(body.contains("<h2>Message Board</h2>"));
     assert!(body.contains("data-board-tab=\"global\""));
@@ -571,19 +564,11 @@ async fn supervision_console_page_serves_canonical_surface() {
     assert!(
         body.contains("data-board-network-tab=\"all\" role=\"tab\" aria-selected=\"true\">All")
     );
-    assert!(body.contains("activeBoardTab === \"network\" && activeBoardNetworkTab === \"all\""));
     assert!(body.contains("board-message-category"));
     assert!(!body.contains("id=\"board-channels\""));
-    assert!(body.contains("function loadBoardMessages(options = {})"));
-    assert!(body.contains("function hivesPageTopics(payload)"));
     // The Hive page lists this node's private Hives; nothing public is shown or kept here.
-    assert!(body.contains("return safeArray(payload.private_hives);"));
-    assert!(body.contains("/v1/client/hives?limit="));
     assert!(!body.contains("public_topics"));
     assert!(!body.contains("public_topic_messages"));
-    assert!(body.contains("const rows = hivesPageTopics(payload);"));
-    assert!(body.contains("const hives = hivesPageTopics(payload);"));
-    assert!(body.contains("const topics = hivesPageTopics(payload);"));
     assert!(!body.contains("id=\"board-manage\""));
     assert!(!body.contains("id=\"board-refresh\""));
     assert!(!body.contains("id=\"board-composer\""));
@@ -593,4 +578,6 @@ async fn supervision_console_page_serves_canonical_surface() {
     assert!(!body.contains("data-board-channel-action"));
     assert!(!body.contains("data-board-service-action"));
     assert!(!body.contains("data-board-reply"));
+
+    crate::routes::console::tests::check_page(&body, "surface");
 }

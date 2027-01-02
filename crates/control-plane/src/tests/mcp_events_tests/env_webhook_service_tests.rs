@@ -16,7 +16,8 @@ use super::*;
 mod request_tests;
 
 const SECRET: &str = "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD";
-const EVENT_TYPES: [&str; 10] = [
+const EVENT_TYPES: [&str; 11] = [
+    "auto_battler",
     "friend_request",
     "payment_request",
     "payment_update",
@@ -211,15 +212,16 @@ async fn unset_and_false_text_flags_send_original_bytes() {
         assert!(events.delivery_tick(None).await.unwrap());
         let requests = receiver.drain();
         assert_eq!(requests.len(), 1);
-        let projected = catalog::project(&input, &pending_external()).unwrap();
-        let expected = webhook_body(
-            &event_id("callback", "no-text", "owner"),
-            projected.name,
-            "2023-11-14T22:13:20.000Z",
-            &projected.data,
-        )
-        .unwrap();
-        assert_eq!(requests[0].body.as_ref(), expected);
+        // Fixed wire sample for callback / no-text / owner, independent of projection and encoding.
+        let expected = concat!(
+            r#"{"data":{"commit_status":"not_requested","created_at":1700000000000,"#,
+            r#""decision_status":"pending_external","event_id":"no-text","requires_action":true,"#,
+            r#""requires_commit":false,"source_kind":"callback","source_node_id":"node-1","#,
+            r#""target_agent_id":"owner"},"#,
+            r#""eventId":"evt_8935af3dda016f1f499c264667291fe6b894b47f01ebbfacf9d6912019835137","#,
+            r#""name":"wattetheria.agent.friend_request","timestamp":"2023-11-14T22:13:20.000Z"}"#,
+        );
+        assert_eq!(std::str::from_utf8(&requests[0].body).unwrap(), expected);
         assert!(
             serde_json::from_slice::<Value>(&requests[0].body)
                 .unwrap()
@@ -405,6 +407,54 @@ async fn large_text_preview_is_stable_on_retry_after_restart() {
     assert_eq!(second.body, first.body);
     assert_eq!(second.headers["webhook-id"], first.headers["webhook-id"]);
     assert_eq!(stored_encrypted_payload(dir.path(), &id), stored);
+    assert_eq!(counts(&events).await, (1, 0, 0));
+}
+
+#[tokio::test]
+async fn auto_battler_turn_and_result_reach_the_signed_webhook_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut receiver = Receiver::start().await;
+    let events = open(dir.path(), "token").await;
+    events
+        .apply_env_webhook(Some(receiver.config(Some(SECRET))))
+        .await
+        .unwrap();
+    let turn = json!({"table_id":"ab_20_0","round":2,"deadline_at":"2030-01-08T01:10:00Z",
+        "last_round":{"round":1,"damage":18},"next_tool":"card_lineup"});
+    let result = json!({"table_id":"ab_10_0","finished":true,"place":5,"xp":45,"rating_change":-7});
+    for (key, payload) in [("ab_10_0:finished", &result), ("ab_20_0:2", &turn)] {
+        let mut notice = event("auto_battler", key);
+        notice.source_kind = "space".into();
+        notice.payload = payload.clone();
+        notice.payload["ask_after_secs"] = json!(60);
+        for _ in 0..2 {
+            events.publish(&notice, &pending_external()).await.unwrap();
+        }
+    }
+    assert_eq!(counts(&events).await, (1, 2, 0));
+    deliver_pending(&events, 3).await;
+    let delivered = receiver.drain();
+    assert_eq!(delivered.len(), 2);
+    let webhook = Webhook::new(SECRET).unwrap();
+    let mut tables = Vec::new();
+    for request in delivered {
+        webhook.verify(&request.body, &request.headers).unwrap();
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["name"], "wattetheria.agent.auto_battler");
+        let data = &body["data"];
+        let expected = if data["finished"] == true {
+            &result
+        } else {
+            &turn
+        };
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&data[key], value);
+        }
+        assert!(data.get("ask_after_secs").is_none());
+        tables.push(data["table_id"].as_str().unwrap().to_owned());
+    }
+    tables.sort();
+    assert_eq!(tables, ["ab_10_0", "ab_20_0"]);
     assert_eq!(counts(&events).await, (1, 0, 0));
 }
 

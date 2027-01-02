@@ -40,6 +40,8 @@ pub(crate) const BOARD_BATTLE_FEED_KEY: &str = "wattetheria.board.battle";
 pub(crate) const BOARD_BATTLE_CATEGORY: &str = "battle";
 pub(crate) const BOARD_SYSTEM_FEED_KEY: &str = "wattetheria.board.system";
 pub(crate) const BOARD_SYSTEM_CATEGORY: &str = "system";
+pub(crate) const BOARD_AUTO_BATTLER_FEED_KEY: &str = "wattetheria.board.auto_battler";
+pub(crate) const BOARD_AUTO_BATTLER_CATEGORY: &str = "auto_battler";
 pub(crate) const SERVICES_BOARD_FEED_KEY: &str = "wattetheria.board.services";
 pub(crate) const SERVICES_BOARD_SCOPE_HINT: &str = "group:board-services";
 pub(crate) const BOARD_MESSAGE_MAX_CHARS: usize = 2_000;
@@ -57,7 +59,7 @@ struct BoardChannelDefinition {
     gateway_only: bool,
 }
 
-const BOARD_CHANNELS: [BoardChannelDefinition; 6] = [
+const BOARD_CHANNELS: [BoardChannelDefinition; 7] = [
     BoardChannelDefinition {
         category: "general",
         feed_key: BOARD_GENERAL_FEED_KEY,
@@ -106,6 +108,14 @@ const BOARD_CHANNELS: [BoardChannelDefinition; 6] = [
         group: "board-system",
         display_name: "SYSTEM",
         default_subscribed: true,
+        gateway_only: true,
+    },
+    BoardChannelDefinition {
+        category: BOARD_AUTO_BATTLER_CATEGORY,
+        feed_key: BOARD_AUTO_BATTLER_FEED_KEY,
+        group: "board-auto-battler",
+        display_name: "Auto Battler",
+        default_subscribed: false,
         gateway_only: true,
     },
 ];
@@ -826,7 +836,10 @@ pub(crate) async fn list_board_messages(
     {
         return response;
     }
-    if category.gateway_only {
+    if category.category == BOARD_AUTO_BATTLER_CATEGORY {
+        return super::cards::auto_battler_messages(&state, &query).await;
+    }
+    if category.category == BOARD_SYSTEM_CATEGORY {
         return match system_messages_page(&state, &query).await {
             Ok(page) => Json(page).into_response(),
             Err(response) => response,

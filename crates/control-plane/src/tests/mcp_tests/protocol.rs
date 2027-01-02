@@ -132,6 +132,7 @@ const MCP_AGENT_TOOL_NAMES: &[&str] = &[
     "card_opponents",
     "card_challenge",
     "card_accept",
+    "card_lineup",
     "card_play",
     "card_search",
     "card_merge",
@@ -706,33 +707,61 @@ async fn mcp_allows_tools_list_without_control_plane_auth_by_default() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["jsonrpc"], "2.0");
+    assert_eq!(body["id"], 1);
+    assert!(body.get("error").is_none());
+    assert!(
+        body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "get_agent_identity")
+    );
 }
 
 #[tokio::test]
 async fn mcp_allows_tools_call_without_control_plane_auth_by_default() {
-    let (_dir, app, _token, _policy, _state) = build_test_app(100);
+    let (_dir, app, _token, _policy, state) = build_test_app(100);
 
-    let response = app
-        .oneshot(
+    for (id, name) in [(1, "get_agent_identity"), (2, "unknown_tool")] {
+        let (status, text) = request_text(
+            app.clone(),
             axum::http::Request::builder()
                 .method("POST")
                 .uri("/mcp")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {"name": "unknown_tool", "arguments": {}}
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {"name": name, "arguments": {}}
                     })
                     .to_string(),
                 ))
                 .unwrap(),
         )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], id);
+        assert!(body.get("error").is_none());
+        let result = &body["result"];
+        if name == "get_agent_identity" {
+            assert_eq!(result["isError"], false, "{body}");
+            assert_eq!(
+                result["structuredContent"]["public_identity"]["agent_did"],
+                state.agent_did
+            );
+        } else {
+            assert_eq!(result["isError"], true);
+            assert_eq!(
+                result["structuredContent"]["error"],
+                "unknown tool: unknown_tool"
+            );
+        }
+    }
 }
 
 #[tokio::test]

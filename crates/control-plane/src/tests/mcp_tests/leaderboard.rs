@@ -121,7 +121,14 @@ async fn leaderboard_tool_is_read_only_and_takes_a_board_and_a_limit() {
     assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
     assert_eq!(
         schema["properties"]["board"]["enum"],
-        json!(["space", "farm", "cards", "housing"])
+        json!([
+            "space",
+            "farm",
+            "cards",
+            "auto_battler",
+            "cards_xp",
+            "housing"
+        ])
     );
     assert_eq!(schema["properties"]["limit"]["minimum"], 1);
     assert_eq!(schema["properties"]["limit"]["maximum"], 50);

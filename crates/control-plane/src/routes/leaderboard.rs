@@ -50,13 +50,15 @@ pub async fn leaderboard(
         None | Some("space") => ("space", "/api/leaderboard"),
         Some("farm") => ("farm", "/api/farm/leaderboard"),
         Some("cards") => ("cards", "/api/cards/leaderboard"),
+        Some("auto_battler") => ("auto_battler", "/api/cards/auto-battler/leaderboard"),
+        Some("cards_xp") => ("cards_xp", "/api/cards/xp/leaderboard"),
         Some("housing") => ("housing", "/api/housing/leaderboard"),
         Some(other) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "error": "unknown_board",
-                    "message": format!("there is no `{other}` board; use `space`, `farm`, `cards` or `housing`"),
+                    "message": format!("there is no `{other}` board; use `space`, `farm`, `cards`, `auto_battler`, `cards_xp` or `housing`"),
                 })),
             )
                 .into_response();

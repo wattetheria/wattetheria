@@ -187,7 +187,7 @@ pub async fn game_info(
     } else if status.is_success() && game_id == crate::routes::hunt::GAME_ID {
         body["tools"] = crate::routes::hunt::tools();
     } else if status.is_success() && game_id == crate::routes::cards::GAME_ID {
-        body["tools"] = crate::routes::cards::tools();
+        body["tools"] = crate::routes::cards::tools(body["numbers"]["auto_battler"].is_object());
     }
     if status.is_success()
         && !body["usdc_market"].is_null()

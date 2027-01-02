@@ -1948,6 +1948,32 @@ fn friend_request_resolution_or_review(
     Some(resolution)
 }
 
+pub(crate) async fn auto_battler(state: &ControlPlaneState, key: &str, payload: Value) -> bool {
+    let created_at = chrono::Utc::now().timestamp_millis().max(0).cast_unsigned();
+    let event = AgentEventEnvelope {
+        event_id: format!("auto_battler:{}:{key}", state.agent_did),
+        event_type: "auto_battler".into(),
+        source_kind: "space".into(),
+        source_node_id: None,
+        target_agent_id: Some(state.agent_did.clone()),
+        target_executor: None,
+        agent_envelope: None,
+        payload,
+        requires_commit: false,
+        allowed_actions: vec!["ignore".into()],
+        correlation_id: None,
+        dedupe_key: Some(format!("auto_battler:{key}")),
+        created_at,
+    };
+    let response = process_agent_event_decision(state, event, None, created_at).await;
+    response.status().is_success()
+        && axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice::<AgentEventCallbackResponse>(&body).ok())
+            .is_some_and(|answer| answer.ok)
+}
+
 pub(crate) async fn process_agent_event_decision(
     state: &ControlPlaneState,
     mut event: AgentEventEnvelope,

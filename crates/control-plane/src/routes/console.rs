@@ -190,34 +190,79 @@ fn render_supervision_console(bootstrap_control_token: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn check_page(body: &str, scenario: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("console.html");
+        let checks = include_str!("../tests/supervision_console.js");
+        let html = body.replacen("<body>", &format!("<body><script>{checks}</script>"), 1);
+        std::fs::write(&page, html).unwrap();
+        let chrome = if cfg!(target_os = "macos") {
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        } else {
+            "google-chrome"
+        };
+        let output = std::process::Command::new(chrome)
+            .args([
+                "--headless",
+                "--no-first-run",
+                "--disable-background-networking",
+                "--dump-dom",
+                "--virtual-time-budget=5000",
+            ])
+            .arg(format!(
+                "--user-data-dir={}",
+                dir.path().join("profile").display()
+            ))
+            .arg(format!("file://{}?case={scenario}", page.display()))
+            .output()
+            .expect("run supervision console checks in headless Chrome");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dom = String::from_utf8(output.stdout).unwrap();
+        let result = dom.split_once("<body>").expect("console body").1;
+        assert!(
+            result.starts_with("console checks passed</body>"),
+            "{}",
+            result.chars().take(600).collect::<String>()
+        );
+    }
+
+    fn check_console(scenario: &str) {
+        check_page(
+            &render_supervision_console(r#""console-test-token""#),
+            scenario,
+        );
+    }
 
     #[test]
     fn dm_load_failure_is_not_replaced_with_an_empty_history() {
-        let script = include_str!("supervision_console/js/refresh.js");
-
-        assert!(script.contains(
-            "if (dmMessagesResult.status === \"rejected\") throw dmMessagesResult.reason;"
-        ));
-        assert!(script.contains("const dmMessages = dmMessagesResult.value;"));
-        assert!(!script.contains("dmMessagesResult.value : []"));
+        check_console("dmFailure");
     }
 
     #[test]
     fn message_refresh_script_loads_before_console_bootstrap() {
-        let polling = SUPERVISION_CONSOLE_JS
-            .find("const messageRefreshBaseDelayMs")
-            .expect("message refresh script");
-        let bootstrap = SUPERVISION_CONSOLE_JS
-            .find("document.getElementById(\"load-identities\")")
-            .expect("console bootstrap script");
+        check_console("bootstrap");
+    }
 
-        assert!(polling < bootstrap);
+    #[test]
+    fn message_refresh_is_visibility_aware_and_scoped_to_message_views() {
+        check_console("polling");
+    }
+
+    #[test]
+    fn message_refresh_handles_empty_hive_recovery_and_avoids_duplicate_dm_fetch() {
+        check_console("hiveRecovery");
     }
 
     #[test]
     fn guilds_console_surface_is_removed_while_organization_identity_data_remains() {
+        check_console("organizations");
         let template = include_str!("supervision_console/template.html");
         let identity_list = include_str!("supervision_console/js/identity-list.js");
         let identity_styles = include_str!("supervision_console/css/identity.css");
@@ -235,36 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn message_refresh_is_visibility_aware_and_scoped_to_message_views() {
-        let script = include_str!("supervision_console/js/message-refresh.js");
-
-        assert!(script.contains("document.visibilityState === \"visible\""));
-        assert!(script.contains("page === \"swarm\" || page === \"board\" || page === \"social\""));
-        assert!(script.contains("messageRefreshBaseDelayMs = 10000"));
-        assert!(script.contains("messageRefreshMaxDelayMs = 60000"));
-        assert!(script.contains("/v1/client/friends/messages?"));
-        assert!(script.contains("lastConsolePayload !== payload"));
-        assert!(!script.contains("refreshConsole("));
-    }
-
-    #[test]
-    fn message_refresh_handles_empty_hive_recovery_and_avoids_duplicate_dm_fetch() {
-        let hives = include_str!("supervision_console/js/hives.js");
-        let refresh = include_str!("supervision_console/js/refresh.js");
-
-        assert!(hives.contains("changed: !hadCachedMessages ||"));
-        assert!(refresh.contains("restartMessageRefreshForCurrentView({ immediate: false })"));
-    }
-
-    #[test]
     fn service_agent_identity_delete_requires_destructive_confirmation() {
+        check_console("deletion");
         let script = include_str!("supervision_console/js/agent-identities.js");
 
-        assert!(script.contains("data-service-agent-delete"));
-        assert!(script.contains("confirmDialog({"));
         assert!(script.contains("Delete Service Agent DID"));
         assert!(script.contains("This cannot be undone."));
-        assert!(script.contains("{ method: \"DELETE\", auth: true }"));
         assert!(script.contains("<th>Service Agent</th><th>Service DID</th>"));
         assert!(
             !script.contains("[\"service_agent_identity_id\", identity.service_agent_identity_id")
@@ -275,6 +296,7 @@ mod tests {
 
     #[test]
     fn runtime_identity_import_requires_preview_confirmation_and_uses_theme_tokens() {
+        check_console("imports");
         let template = include_str!("supervision_console/template.html");
         let script = include_str!("supervision_console/js/agent-identities.js");
         let styles = include_str!("supervision_console/css/agent-identities.css");
@@ -293,19 +315,6 @@ mod tests {
             template
                 .contains("Importing after local data exists can make that data inconsistent with the new Runtime Agent identity.")
         );
-        assert!(script.contains("/v1/wattetheria/agent-identities/runtime/import/preview"));
-        assert!(script.contains("/v1/wattetheria/agent-identities/service-agents/import/preview"));
-        assert!(script.contains("showRuntimeIdentityImportPreview(result, runtime)"));
-        assert!(script.contains("qs(\"runtime-identity-import-warning\").hidden = !runtime"));
-        assert!(script.contains("agent_did: phase === \"preview\" ? confirmedDid : did || null"));
-        assert!(script.contains("service_did: phase === \"preview\" ? confirmedDid : did || null"));
-        assert!(script.contains("generation !== agentIdentityModalGeneration"));
-        assert!(script.contains("qs(\"agent-identity-operation\").value !== operation"));
-        assert!(script.contains("dataset.phase === \"submitting\""));
-        assert!(script.contains("setAgentIdentityModalDismissalDisabled(true)"));
-        assert!(script.contains(
-            "resetAgentIdentityModal();\n        try {\n          await loadManagedAgentIdentities();"
-        ));
         assert!(script.contains("Confirm Runtime Agent DID"));
         assert!(script.contains("Confirm Service Agent DID"));
         assert!(script.contains("\"Derived Service Agent Identity\""));
@@ -326,6 +335,7 @@ mod tests {
 
     #[test]
     fn provider_identity_is_separate_and_its_credentials_are_manageable() {
+        check_console("providerIdentity");
         let template = include_str!("supervision_console/template.html");
         let script = include_str!("supervision_console/js/agent-identities.js");
         let styles = include_str!("supervision_console/css/agent-identities.css");
@@ -347,13 +357,6 @@ mod tests {
         assert!(template.contains("id=\"provider-credential-import\""));
         assert!(template.contains("id=\"provider-agent-credentials\""));
         assert!(template.contains("id=\"provider-identity-export\""));
-        assert!(script.contains("/v1/wattetheria/provider-identity"));
-        assert!(script.contains("/v1/wattetheria/provider-identity/export"));
-        assert!(script.contains("/v1/wattetheria/provider-identity/credentials"));
-        assert!(script.contains("exportIdentityBackup(\"provider\")"));
-        assert!(script.contains("Export ${identityLabel} DID"));
-        assert!(script.contains("openAgentCredentialModal(\"provider\")"));
-        assert!(script.contains("renderProviderIdentityManagement()"));
         assert!(!template.contains("id=\"provider-identity-import\""));
         assert!(!script.contains("switchProviderIdentity"));
         assert!(styles.contains("#provider-identity-view"));
@@ -364,56 +367,30 @@ mod tests {
 
     #[test]
     fn new_servicenet_publication_only_lists_unpublished_unbound_dids() {
+        check_console("publication");
         let script = include_str!("supervision_console/js/agent-identities.js");
 
-        assert!(script.contains("identity.service_agent_identity_id === current"));
-        assert!(
-            script.contains("const current = selected === undefined ? select.value : selected")
-        );
-        assert!(!script.contains("const current = selected || select.value"));
-        assert!(
-            script.contains(
-                "!identity.bound_agent_id && identity.agent_card_status !== \"published\""
-            )
-        );
         assert!(script.contains("No unpublished Service Agent DID available"));
-        assert!(!script.contains(
-            "identity.bound_agent_id && identity.service_agent_identity_id !== current ? \" disabled\""
-        ));
     }
 
     #[test]
     fn published_servicenet_agent_did_is_read_only_when_editing() {
+        check_console("published");
         let template = include_str!("supervision_console/template.html");
-        let script = include_str!("supervision_console/js/servicenet.js");
 
         assert!(template.contains("id=\"servicenet-identity-select-field\""));
         assert!(template.contains("id=\"servicenet-identity-readonly-field\" hidden"));
         assert!(template.contains("id=\"servicenet-identity-readonly\" type=\"text\" readonly"));
         assert!(template.contains("Agent DID is fixed after publication."));
-        assert!(
-            script.contains(
-                "qs(\"servicenet-identity-select-field\").hidden = editingPublishedAgent"
-            )
-        );
-        assert!(script.contains(
-            "qs(\"servicenet-identity-readonly-field\").hidden = !editingPublishedAgent"
-        ));
-        assert!(script.contains("selectedIdentity?.service_did || agent.service_did || \"\""));
     }
 
     #[test]
     fn runtime_and_service_agent_dids_require_confirmation_before_export() {
+        check_console("exports");
         let template = include_str!("supervision_console/template.html");
         let script = include_str!("supervision_console/js/agent-identities.js");
 
         assert!(template.contains("id=\"runtime-identity-export\""));
-        assert!(script.contains("data-service-agent-export"));
-        assert!(script.contains("/v1/wattetheria/agent-identities/runtime/export"));
-        assert!(script.contains("/service-agents/${encodeURIComponent(identityId)}/export"));
         assert!(script.contains("Anyone with this file controls the DID."));
-        assert!(script.contains("confirmText: \"Export DID\""));
-        assert!(script.contains("URL.createObjectURL(blob)"));
-        assert!(script.contains("URL.revokeObjectURL(url)"));
     }
 }

@@ -17,6 +17,7 @@ pub(crate) enum EventKind {
     WorldEvent,
     DailyReport,
     DailySkin,
+    AutoBattler,
 }
 
 impl EventKind {
@@ -35,6 +36,7 @@ impl EventKind {
             "world_event" => Some(Self::WorldEvent),
             "daily_report" => Some(Self::DailyReport),
             "daily_skin" => Some(Self::DailySkin),
+            "auto_battler" => Some(Self::AutoBattler),
             _ => None,
         }
     }
@@ -56,6 +58,7 @@ impl EventKind {
             Self::WorldEvent => "wattetheria.world.event",
             Self::DailyReport => "wattetheria.agent.daily_report",
             Self::DailySkin => "wattetheria.agent.daily_skin",
+            Self::AutoBattler => "wattetheria.agent.auto_battler",
         }
     }
 
@@ -117,6 +120,17 @@ impl EventKind {
                 ("scene", "string"),
                 ("skin", "object"),
                 ("files", "object"),
+            ],
+            Self::AutoBattler => &[
+                ("table_id", "string"),
+                ("round", "integer"),
+                ("deadline_at", "string"),
+                ("last_round", "object"),
+                ("next_tool", "string"),
+                ("finished", "boolean"),
+                ("place", "integer"),
+                ("xp", "integer"),
+                ("rating_change", "integer"),
             ],
         }
     }
@@ -194,6 +208,21 @@ fn insert_payload_objects(data: &mut Map<String, Value>, payload: &Value, keys: 
     for key in keys {
         if let Some(part) = payload.get(key).filter(|part| part.is_object()) {
             data.insert(key.to_owned(), part.clone());
+        }
+    }
+}
+
+fn project_auto_battler(data: &mut Map<String, Value>, payload: &Value) {
+    insert_payload_str(data, "table_id", payload, &["/table_id"]);
+    insert_payload_str(data, "deadline_at", payload, &["/deadline_at"]);
+    insert_payload_str(data, "next_tool", payload, &["/next_tool"]);
+    insert_payload_bool(data, "finished", payload, "/finished");
+    if let Some(last) = payload.get("last_round").filter(|v| v.is_object()) {
+        data.insert("last_round".into(), last.clone());
+    }
+    for key in ["round", "place", "xp", "rating_change"] {
+        if let Some(n) = payload[key].as_i64() {
+            data.insert(key.into(), n.into());
         }
     }
 }
@@ -298,6 +327,7 @@ fn project_event_fields(
             insert_payload_str(data, "scene", payload, &["/scene"]);
             insert_payload_objects(data, payload, ["skin", "files"]);
         }
+        EventKind::AutoBattler => project_auto_battler(data, payload),
     }
 
     full_content
@@ -407,6 +437,14 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn every_projection_uses_only_fields_declared_by_its_payload_schema() {
         let samples = [
+            (
+                EventKind::AutoBattler,
+                json!({"table_id":"ab_10_0","round":2,"deadline_at":"2030-01-08T01:10:00Z","last_round":{"round":1},"next_tool":"card_lineup"}),
+            ),
+            (
+                EventKind::AutoBattler,
+                json!({"table_id":"ab_10_0","finished":true,"place":5,"xp":45,"rating_change":-7}),
+            ),
             (EventKind::FriendRequest, json!({})),
             (
                 EventKind::PaymentRequest,
@@ -479,6 +517,7 @@ mod tests {
                 EventKind::WorldEvent => ("announcement", event.payload.clone()),
                 EventKind::DailyReport => ("day", json!("2030-01-08")),
                 EventKind::DailySkin => ("scene", json!("farm")),
+                EventKind::AutoBattler => ("table_id", json!("ab_10_0")),
             };
             assert_eq!(projected.data[field], expected);
             let fields = projected.data.as_object().expect("object data");
@@ -489,6 +528,7 @@ mod tests {
                 assert!(match field_type {
                     "string" => value.is_string(),
                     "boolean" => value.is_boolean(),
+                    "integer" if name == "rating_change" => value.is_i64(),
                     "integer" => value.is_u64(),
                     "object" => value.is_object(),
                     _ => false,

@@ -98,16 +98,22 @@ test("fetchStargazers authenticates and follows pagination", async () => {
   }));
   const pages = [firstPage, [{ starred_at: "2026-02-01T00:00:00Z" }]];
   const fetchImpl = async (url, options) => {
+    const query = new URL(url).searchParams;
+    assert.equal(query.get("per_page"), "100");
+    const page = Number(query.get("page"));
+    assert.equal(page, requests.length + 1);
+    assert.ok(page <= pages.length);
     requests.push({ url: String(url), options });
     return {
       ok: true,
-      json: async () => pages.shift(),
+      json: async () => pages[page - 1],
     };
   };
 
   const result = await fetchStargazers("wattetheria/wattetheria", "test-token", fetchImpl);
 
   assert.equal(result.length, 101);
+  assert.deepEqual(result, pages.flat());
   assert.equal(requests.length, 2);
   assert.match(requests[0].url, /per_page=100&page=1/);
   assert.equal(requests[0].options.headers.Authorization, "Bearer test-token");

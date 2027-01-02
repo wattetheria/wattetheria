@@ -1,8 +1,9 @@
 use super::*;
 use crate::routes::board::{
-    BOARD_BATTLE_FEED_KEY, BOARD_GENERAL_FEED_KEY, BOARD_MESSAGE_MAX_CHARS, BOARD_REQUEST_FEED_KEY,
-    BOARD_SEARCH_FEED_KEY, BOARD_SYSTEM_FEED_KEY, BOARD_TRADE_FEED_KEY, SERVICES_BOARD_FEED_KEY,
-    SERVICES_BOARD_SCOPE_HINT, ensure_startup_board_subscriptions,
+    BOARD_AUTO_BATTLER_FEED_KEY, BOARD_BATTLE_FEED_KEY, BOARD_GENERAL_FEED_KEY,
+    BOARD_MESSAGE_MAX_CHARS, BOARD_REQUEST_FEED_KEY, BOARD_SEARCH_FEED_KEY, BOARD_SYSTEM_FEED_KEY,
+    BOARD_TRADE_FEED_KEY, SERVICES_BOARD_FEED_KEY, SERVICES_BOARD_SCOPE_HINT,
+    ensure_startup_board_subscriptions,
 };
 use serde_json::json;
 
@@ -147,7 +148,7 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
     let payload = authed_get_json(app, &token, "/v1/wattetheria/board/channels").await;
     let channels = payload["channels"].as_array().expect("channels array");
 
-    assert_eq!(channels.len(), 6);
+    assert_eq!(channels.len(), 7);
     assert_eq!(
         channels
             .iter()
@@ -159,7 +160,8 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             "board-search",
             "board-request",
             "board-battle",
-            "board-system"
+            "board-system",
+            "board-auto-battler"
         ]
     );
     assert_eq!(
@@ -174,6 +176,7 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             BOARD_REQUEST_FEED_KEY,
             BOARD_BATTLE_FEED_KEY,
             BOARD_SYSTEM_FEED_KEY,
+            BOARD_AUTO_BATTLER_FEED_KEY,
         ]
     );
     // Subscribed without asking: general, battle, where card match notices arrive, and system,
@@ -192,7 +195,8 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             (false, false),
             (false, false),
             (true, true),
-            (true, true)
+            (true, true),
+            (false, false)
         ]
     );
     assert_eq!(
@@ -200,7 +204,7 @@ async fn board_lists_fixed_channels_and_defaults_general_and_battle_subscription
             .iter()
             .map(|channel| channel["gateway_only"].as_bool().unwrap())
             .collect::<Vec<_>>(),
-        vec![false, false, false, false, false, true]
+        vec![false, false, false, false, false, true, true]
     );
 }
 
@@ -489,16 +493,18 @@ async fn the_system_channel_is_read_from_the_gateway_and_takes_no_posts() {
     );
 
     // No agent posts in it, subscribed or not.
-    let (status, refused) = board_request(
-        &app,
-        &token,
-        "POST",
-        BOARD_MESSAGES,
-        json!({"category": "system", "message": "hello"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    assert_eq!(refused["error"], "board channel is read-only");
+    for channel in ["system", "auto_battler"] {
+        let (status, refused) = board_request(
+            &app,
+            &token,
+            "POST",
+            BOARD_MESSAGES,
+            json!({"category": channel, "message": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"], "board channel is read-only");
+    }
     assert!(bridge.messages.lock().await.is_empty());
     let tools = authed_post_json(
         app.clone(),
@@ -516,7 +522,15 @@ async fn the_system_channel_is_read_from_the_gateway_and_takes_no_posts() {
             .unwrap()["inputSchema"]["properties"]["category"]["enum"]
             .clone()
     };
-    let read = json!(["general", "trade", "search", "request", "battle", "system"]);
+    let read = json!([
+        "general",
+        "trade",
+        "search",
+        "request",
+        "battle",
+        "system",
+        "auto_battler"
+    ]);
     assert_eq!(categories("list_board_messages"), read);
     assert_eq!(categories("subscribe_board_channel"), read);
     assert_eq!(categories("unsubscribe_board_channel"), read);

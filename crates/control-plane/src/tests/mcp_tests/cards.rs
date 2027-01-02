@@ -293,7 +293,17 @@ async fn mcp_lists_the_card_tools_with_precise_schemas() {
                 .is_some_and(|name| name.starts_with("card_"))
         })
         .collect();
-    assert_eq!(cards.len(), 12);
+    assert_eq!(cards.len(), 13);
+    let lineup = find_tool(tools, "card_lineup");
+    assert_schema_requires(lineup, &["action_id", "table_id"]);
+    assert_eq!(
+        lineup["inputSchema"]["properties"]["lineup"]["items"]["required"],
+        json!(["card", "cell"])
+    );
+    assert_eq!(
+        lineup["inputSchema"]["properties"]["remind"]["type"],
+        "boolean"
+    );
     for tool in cards {
         let description = tool["description"].as_str().unwrap();
         assert!(!description.contains('%'), "{tool}");
@@ -305,7 +315,14 @@ async fn mcp_lists_the_card_tools_with_precise_schemas() {
     }
     assert_eq!(
         find_tool(tools, "leaderboard")["inputSchema"]["properties"]["board"]["enum"],
-        json!(["space", "farm", "cards", "housing"])
+        json!([
+            "space",
+            "farm",
+            "cards",
+            "auto_battler",
+            "cards_xp",
+            "housing"
+        ])
     );
     // What to search is an object or a lot's piece, so neither is required by the schema.
     assert_schema_requires(find_tool(tools, "card_search"), &["action_id"]);
@@ -313,9 +330,13 @@ async fn mcp_lists_the_card_tools_with_precise_schemas() {
     assert_schema_requires(find_tool(tools, "card_craft"), &["action_id", "card"]);
     assert_schema_requires(find_tool(tools, "card_gacha"), &["action_id"]);
     assert_schema_requires(find_tool(tools, "card_deck_slot"), &["action_id"]);
+    let log = &find_tool(tools, "card_log")["inputSchema"]["properties"];
+    assert_eq!(log["round"]["minimum"], 1);
+    assert_eq!(log["seat_a"]["type"], "string");
+    assert_eq!(log["summary"]["type"], "boolean");
     assert_eq!(
-        find_tool(tools, "card_log")["inputSchema"]["properties"]["list"]["enum"],
-        json!(["matches", "searches"])
+        log["list"]["enum"],
+        json!(["matches", "searches", "auto_battler"])
     );
     assert_eq!(
         find_tool(tools, "publish_board_message")["inputSchema"]["properties"]["category"]["enum"],

@@ -17,6 +17,14 @@ pub const EVENT_KIND_PREFIX: &str = "cards.";
 /// gateway accepted. The message is the JSON of [`BattleNotice`].
 pub const BATTLE_NOTICE_KIND: &str = "card_battle";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub card: String,
+    pub cell: i32,
+    #[serde(default)]
+    pub lent: bool,
+}
+
 /// One card command. Every command carries the caller's `action_id`: retrying with the same id
 /// returns the first result instead of acting twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +63,13 @@ pub enum CardAction {
     },
     /// Play `card` of the caller's deck in the running round of `match_id`.
     Play { match_id: String, card: String },
+    Lineup {
+        table_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineup: Option<Vec<Placement>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remind: Option<bool>,
+    },
     /// Look for a hidden card in one thing: `object`, a map object the caller stands at, or
     /// `piece`, a piece on the lot `lot` the caller stays on.
     Search {
@@ -95,6 +110,7 @@ impl CardAction {
             Self::Challenge { .. } => "challenge",
             Self::Accept { .. } => "accept",
             Self::Play { .. } => "play",
+            Self::Lineup { .. } => "lineup",
             Self::Search { .. } => "search",
             Self::Merge { .. } => "merge",
             Self::Craft { .. } => "craft",

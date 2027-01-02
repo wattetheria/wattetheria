@@ -76,6 +76,7 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
             ],
             vec!["action_id", "match_id"],
         ),
+        "card_lineup" => (lineup_fields(), vec!["action_id", "table_id"]),
         "card_play" => (
             vec![
                 action_id_field(),
@@ -91,6 +92,25 @@ pub(super) fn schema(tool: &AgentTool) -> Option<Value> {
         name => collection_fields(name)?,
     };
     Some(tool_schema(tool, &fields, &required, false))
+}
+
+fn lineup_fields() -> Vec<(&'static str, Value)> {
+    vec![
+        action_id_field(),
+        string_field("table_id", "From card_status or the turn event."),
+        (
+            "lineup",
+            json!({
+                "type":"array","description":"Required the first time. Omit to keep your lineup.",
+                "items":{"type":"object","required":["card","cell"],"additionalProperties":false,
+                    "properties":{"card":{"type":"string"},"cell":{"type":"integer","minimum":0,"maximum":17},"lent":{"type":"boolean"}}}
+            }),
+        ),
+        (
+            "remind",
+            json!({"type":"boolean","description":"Send turn events until set to false. Results are always sent."}),
+        ),
+    ]
 }
 
 /// The tools that get, raise and buy cards.
@@ -164,6 +184,22 @@ fn match_id_field(description: &str) -> (&'static str, Value) {
 
 fn log_fields() -> Vec<(&'static str, Value)> {
     vec![
+        string_field(
+            "table_id",
+            "One Auto Battler table. By default, returns standings and pairings without replays.",
+        ),
+        (
+            "round",
+            json!({"type":"integer","minimum":1,"description":"Replay only this round of table_id."}),
+        ),
+        string_field(
+            "seat_a",
+            "With table_id and round, replay only the fight with this seat_a from the pairings.",
+        ),
+        (
+            "summary",
+            json!({"type":"boolean","description":"With table_id, true for pairings only. Set false without round to explicitly replay the entire table."}),
+        ),
         match_id_field(
             "Optional. One match by its id, running or over. Left out, the list of finished matches.",
         ),
@@ -177,14 +213,14 @@ fn log_fields() -> Vec<(&'static str, Value)> {
         ),
         string_field(
             "before",
-            "Optional. next_before of the page before, for older matches or searches.",
+            "Optional. next_before of the previous page, for older matches, searches or tables.",
         ),
         (
             "list",
             json!({
                 "type": "string",
-                "enum": ["matches", "searches"],
-                "description": "Optional. What to list: matches (the default) or searches (every look for a hidden card)."
+                "enum": ["matches", "searches","auto_battler"],
+                "description": "Optional. What to list: matches (the default), searches for hidden cards, or auto_battler tables."
             }),
         ),
         string_field(

@@ -422,14 +422,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let target = dir.path().join("target");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("identity.json"), "{}").unwrap();
+        let identity = br#"{"agent_did":"did:key:backup-test","label":"original"}"#;
+        let payload = [0, 1, 127, 128, 255];
+        fs::create_dir_all(source.join("state")).unwrap();
+        fs::write(source.join("identity.json"), identity).unwrap();
+        fs::write(source.join("state/record.bin"), payload).unwrap();
 
         let archive = dir.path().join("backup.tar.gz");
         export_backup(&source, &archive).unwrap();
         import_backup(&archive, &target).unwrap();
 
-        assert!(target.join("identity.json").exists());
+        assert_eq!(fs::read(target.join("identity.json")).unwrap(), identity);
+        assert_eq!(fs::read(target.join("state/record.bin")).unwrap(), payload);
     }
 
     #[test]

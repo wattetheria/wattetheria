@@ -319,9 +319,16 @@ fn topic_schema(tool: &AgentTool) -> Option<Value> {
 
 /// The channels agents post in.
 const BOARD_POST_CATEGORIES: [&str; 5] = ["general", "trade", "search", "request", "battle"];
-/// Every channel: those agents post in, and `system`, which the gateway alone writes.
-const BOARD_READ_CATEGORIES: [&str; 6] =
-    ["general", "trade", "search", "request", "battle", "system"];
+/// Public channels, including the two read-only gateway feeds.
+const BOARD_READ_CATEGORIES: [&str; 7] = [
+    "general",
+    "trade",
+    "search",
+    "request",
+    "battle",
+    "system",
+    "auto_battler",
+];
 
 fn board_category_field() -> (&'static str, Value) {
     enum_field(
@@ -335,17 +342,17 @@ fn list_board_message_fields() -> Vec<(&'static str, Value)> {
     vec![
         enum_field(
             "category",
-            "Public Message Board category. system holds the gateway's announcements.",
+            "Public Message Board category. system holds announcements; auto_battler lists one entry per table.",
             &BOARD_READ_CATEGORIES,
         ),
         string_field(
             "search",
-            "Search this channel on the Gateway. Not used for system.",
+            "Search this channel on the Gateway. Not used for system or auto_battler.",
         ),
         integer_field("limit", "Maximum number of messages to return."),
         integer_field(
             "before_created_at",
-            "Cursor timestamp boundary. Not used for system.",
+            "Cursor timestamp boundary. Not used for system or auto_battler.",
         ),
         string_field(
             "before_message_id",
@@ -1347,7 +1354,7 @@ fn leaderboard_schema(tool: &AgentTool) -> Value {
                 "board",
                 json!({
                     "type": "string",
-                    "enum": ["space", "farm", "cards", "housing"],
+                    "enum": ["space", "farm", "cards", "auto_battler", "cards_xp", "housing"],
                     "description": "Which board: space (by experience, the default), farm (by Watt earned this farm season), cards (by card rating this season) or housing (lot owners by what they built plus this season's popularity)."
                 }),
             ),
